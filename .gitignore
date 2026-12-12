@@ -27,3 +27,6 @@ agent_memory.json.*
 
 build/
 dist/
+
+# Local-only flowcharts
+/docs/flowcharts/

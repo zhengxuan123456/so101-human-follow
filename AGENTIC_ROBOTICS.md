@@ -18,7 +18,7 @@
 | 反馈与恢复 | `motion_feedback.py`、`body_recovery.py` | 实际进展、名义端点、硬件证据与单次恢复检查 |
 | 诊断 | `robot_trace.py` | 脱敏、限长的 `robot_event` JSON，写入现有滚动日志 |
 
-完整路径前缀为 `src/so101_human_follow/`。[README](README.md) 提供架构图与上手步骤，[架构指南](ARCHITECTURE.md) 提供更完整的代码导航。[交互流程图](docs/flowcharts/index.html) 需下载后在本地浏览器打开；GitHub 不直接执行 HTML。
+完整路径前缀为 `src/so101_human_follow/`。[README](README.md) 提供框架说明与上手步骤，[架构指南](ARCHITECTURE.md) 提供更完整的代码导航。
 
 ## 共享图与执行权限
 

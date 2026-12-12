@@ -23,7 +23,6 @@ so101-human-follow/
 ├── scripts/                # 四个视觉模型下载与校验脚本
 ├── tests/                  # 模拟反馈、接口、图路由与前端回归
 ├── models/                 # 本地检测资源；不是通用 VLM 权重目录
-├── docs/flowcharts/         # 四张详细 SVG 流程图与离线交互 HTML
 ├── config.example.json     # 可公开的配置模板
 ├── pyproject.toml          # 版本、可选依赖、命令行入口和资源打包
 ├── start_web_preview.bat   # Windows 预览入口
@@ -97,14 +96,7 @@ so101-human-follow/
 
 缺少新鲜上电/正常状态证明时，不能靠“写当前目标保位”重新给失能舵机上扭矩。显式恢复只做一次有界检查；失败、STOP、会话/身份变化和用户任务接管会终止检查，不自动重试。
 
-## 流程图与排查顺序
-
-![1.4 总流程](docs/flowcharts/overview.svg)
-
-- [语言任务流程](docs/flowcharts/language.svg)
-- [主动陪伴流程](docs/flowcharts/companion.svg)
-- [执行与反馈流程](docs/flowcharts/execution.svg)
-- [离线交互流程图](docs/flowcharts/index.html)：下载后用浏览器打开；GitHub 文件页展示源码。
+## 排查顺序
 
 先检查启动版本和控制权，再看 `decision.*`/`agentic.*` 是否产生有效意图，接着看 `command_*`、`companion_feedback.write_accepted` 与实际关节列表，最后对照编码器和 `body_*` 首次故障。不要把“发送成功”当成动作完成。
 

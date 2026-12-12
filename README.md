@@ -11,9 +11,9 @@
 ## 从哪里开始
 
 - 想安装并操作：看[快速开始](#快速开始)和[陪伴模式](#陪伴模式)。
-- 想理解此次重构：看[1.4 重构内容](#14-重构内容)、下面的架构图，以及 [ARCHITECTURE.md](ARCHITECTURE.md)。
+- 想理解此次重构：看[1.4 重构内容](#14-重构内容)、框架与模块说明，以及 [ARCHITECTURE.md](ARCHITECTURE.md)。
 - 想定位不动作、打断或暂停：看[日志与恢复](#日志与恢复)及 [AGENTIC_ROBOTICS.md](AGENTIC_ROBOTICS.md)。
-- 想看完整运行流程：看[流程图](#运行流程图)；历史版本见 [CHANGELOG.md](CHANGELOG.md)。
+- 历史版本和本次发布记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 1.4 重构内容
 
@@ -32,50 +32,13 @@
 
 ### 当前代码框架
 
-```mermaid
-flowchart TD
-    VOICE["文字 / 浏览器语音"] --> SERVICE["AgentService：任务、取消与语音时钟"]
-    CAMERA["本地相机：人脸 / 手势 / 人体检测"] --> OBS["ControlEngine：缓存场景与实测位置"]
-    OBS --> RUNTIME["AgenticRuntime：低频情境调度"]
-    SERVICE --> GRAPH["共享 UnifiedDecisionGraph"]
-    RUNTIME --> GRAPH
-    MODEL["可选模型 API：画面需单独授权"] -.-> GRAPH
-    GRAPH --> RESULT["图外结果：语义动作计划 / 有时限的技能意图"]
-    RESULT --> SKILL["本地连续轮廓与多轴技能编译"]
-    SKILL --> ENGINE["ControlEngine：优先级仲裁、限位与写前检查"]
-    OBS --> ENGINE
-    ENGINE --> BUS["RobotAdapter / LeRobot：唯一串口执行层"]
-    BUS --> FEEDBACK["实测编码器与硬件状态"]
-    FEEDBACK --> MONITOR["BodyMotionMonitor：进展和端点监督"]
-    MONITOR --> ENGINE
-    ENGINE --> LOG["结构化滚动日志"]
-    MONITOR --> LOG
-    MONITOR --> UI["前端：实际状态与手动恢复入口"]
-```
+输入层接收文字、浏览器语音和本地视觉结果；任务服务与情境运行时共享决策图。经过校验的计划由本地技能层编译，交给 ControlEngine 仲裁、限幅和写前检查，再由唯一串口执行层下发。编码器反馈与诊断日志用于核对实际执行结果。
 
 ### 共享 LangGraph 的真实节点
 
-`AgentService` 创建图实例，`AgenticRuntime` 复用该实例。文字和语音先尝试完整本地意图；自主调度可以优先采用已经完成的模型候选。图只负责评估、选择和校验，派发与运动发生在图外。
+四个实际节点分别为 `assess_event`（评估事件）、`select_local`（选择本地候选）、`select_model`（选择模型候选）和 `validate_result`（校验结果）。
 
-```mermaid
-flowchart TD
-    INPUT["文字 / 语音 / 自主事件"] --> ASSESS["assess_event：检查事件、情境和代次"]
-    ASSESS --> VALID_EVENT{"仍有效且允许处理？"}
-    VALID_EVENT -->|否| CANCEL["结束：取消或拒绝，不派发动作"]
-    VALID_EVENT -->|是| ROUTE{"优先采用已完成的模型候选？"}
-    ROUTE -->|否| LOCAL["select_local：本地候选"]
-    ROUTE -->|是| MODEL["select_model：模型候选"]
-    LOCAL --> HIT{"本地命中？"}
-    HIT -->|是| VALIDATE["validate_result：校验结果与当前代次"]
-    HIT -->|否且模型可用| MODEL
-    HIT -->|否且模型不可用| CANCEL
-    MODEL --> MODEL_OK{"有有效候选？"}
-    MODEL_OK -->|否| CANCEL
-    MODEL_OK -->|是| VALIDATE
-    VALIDATE --> FINAL{"结果仍有效？"}
-    FINAL -->|否| CANCEL
-    FINAL -->|是| OUTPUT["返回调用方，再经过本地仲裁和写前检查"]
-```
+`AgentService` 创建图实例，`AgenticRuntime` 复用该实例。文字和语音先尝试完整本地意图；自主调度可以优先采用已经完成的模型候选。图只负责评估、选择和校验，派发与运动发生在图外。
 
 未安装可选 `langgraph` 依赖时，使用同样有限路由的本地回退。图没有持久检查点，不会通过恢复图状态重放机械臂动作。JPEG、聊天原文和完整动作对象不存入图状态。
 
@@ -98,14 +61,6 @@ flowchart TD
 | `robot_trace.py` | 脱敏、限长的结构化诊断事件 | 对齐一次决策、写入与反馈 |
 | `simulation.py`、`teach_recording.py`、`teach_trajectory.py` | 仿真、动作库、示教和轨迹回放 | 预览、录制、保存与连续回放 |
 | `scripts/`、`models/`、`tests/` | 视觉资源下载、本地检测模型与离线回归 | 模型资源缺失或验证失败 |
-
-## 运行流程图
-
-下面保留此前整理的完整流程总览；它用于阅读代码，实际行为以当前源码和上面的版本说明为准。
-
-![SO-101 代码运行流程总览](docs/flowcharts/overview.svg)
-
-[查看流程图资源与交互版说明](docs/flowcharts/index.html)。GitHub 不会直接执行仓库内的 HTML；请下载或克隆仓库后，用浏览器打开 `docs/flowcharts/index.html`。README 中的 Mermaid 与 SVG 可直接在 GitHub 阅读。
 
 ## 快速开始
 
