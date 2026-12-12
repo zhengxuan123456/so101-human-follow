@@ -60,17 +60,92 @@ class FaceVerificationTrackerTest(unittest.TestCase):
         self.assertEqual(fresh.center, shifted.center)
         self.assertEqual(fresh.track_id, result.track_id)
 
-    def test_missing_face_immediately_clears_output_and_changes_reacquired_id(self):
+    def test_short_missing_face_clears_output_and_requires_reverification_before_reusing_track(self):
         original = self.confirmed()
         lost = self.update(1.18, _HeadObservation())
         self.assertIsNone(lost.center)
+        self.assertIsNone(lost.box)
         self.assertIsNone(lost.track_id)
         self.assertFalse(lost.verified)
-        self.assertEqual(lost.state, "")
+        self.assertEqual(lost.state, "confirming")
         pending = self.update(1.24)
-        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertEqual(pending.track_id, original.track_id)
         self.assertEqual(pending.state, "confirming")
         self.assertIsNone(pending.center)
+        self.assertEqual(self.verifier.verify.call_count, 2)
+        self.assertIsNone(self.update(1.28).center)
+        self.assertIsNone(self.update(1.32).center, "three reacquired frames must also span 0.12 seconds")
+        fresh = self.update(1.36)
+        self.assertTrue(fresh.verified)
+        self.assertEqual(fresh.track_id, original.track_id)
+        self.assertEqual(fresh.center, FACE.center)
+
+    def test_empty_frames_cannot_extend_a_confirmed_tracks_gap(self):
+        original = self.confirmed()
+        for at in (1.18, 1.30, 1.44):
+            lost = self.update(at, _HeadObservation())
+            self.assertIsNone(lost.center)
+            self.assertIsNone(lost.box)
+            self.assertFalse(lost.verified)
+            self.assertEqual(self.tracker._last_at, 1.12)
+        pending = self.update(1.50)
+        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertFalse(pending.verified)
+
+    def test_an_unconfirmed_track_does_not_get_a_missing_frame_grace_period(self):
+        pending = self.update(1.0)
+        self.assertFalse(pending.verified)
+        self.update(1.06, _HeadObservation())
+        reacquired = self.update(1.12)
+        self.assertNotEqual(reacquired.track_id, pending.track_id)
+        self.assertFalse(reacquired.verified)
+
+    def test_pose_fallback_during_a_short_gap_never_inherits_the_face_track(self):
+        self.confirmed()
+        fallback = replace(FACE, center=(0.42, 0.48), source="pose", verified=True)
+        lost = self.update(1.18, fallback)
+        self.assertEqual(lost.center, fallback.center)
+        self.assertNotEqual(lost.center, FACE.center)
+        self.assertEqual(lost.source, "pose")
+        self.assertIsNone(lost.track_id)
+
+    def test_ambiguous_target_discards_the_track_even_within_the_short_gap(self):
+        original = self.confirmed()
+        lost = self.update(1.18, _HeadObservation(source="ambiguous"))
+        self.assertIsNone(lost.center)
+        self.assertEqual(lost.state, "ambiguous")
+        self.assertNotEqual(self.update(1.24).track_id, original.track_id)
+
+    def test_reacquisition_jump_cannot_reuse_the_old_track(self):
+        original = self.confirmed()
+        self.update(1.18, _HeadObservation())
+        jumped = replace(FACE, center=(0.8, 0.5), box=(0.7, 0.3, 0.9, 0.7))
+        pending = self.update(1.24, jumped)
+        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertFalse(pending.verified)
+        self.assertEqual(self.verifier.verify.call_count, 2)
+
+    def test_failed_reacquisition_requires_fresh_independent_confirmation_of_the_old_track(self):
+        original = self.confirmed()
+        self.update(1.18, _HeadObservation())
+        self.verifier.verify.return_value = False
+        rejected = self.update(1.24)
+        self.assertIsNone(rejected.track_id)
+        self.assertIsNone(rejected.center)
+        self.assertEqual(rejected.state, "unverified")
+        self.assertEqual(self.tracker._last_at, 1.12)
+        self.verifier.verify.return_value = True
+        for at in (1.30, 1.34, 1.38):
+            pending = self.update(at)
+            self.assertEqual(pending.track_id, original.track_id)
+            self.assertFalse(pending.verified)
+            self.assertIsNone(pending.center)
+            self.assertIsNone(pending.box)
+        fresh = self.update(1.42)
+        self.assertTrue(fresh.verified)
+        self.assertEqual(fresh.track_id, original.track_id)
+        self.assertEqual(self.verifier.verify.call_count, 6,
+                         "each recovery frame must independently pass, even within the usual cache interval")
 
     def test_target_jump_requires_a_new_confirmation(self):
         original = self.confirmed()
@@ -98,8 +173,9 @@ class FaceVerificationTrackerTest(unittest.TestCase):
         self.assertIsNone(self.update(1.06).center)
         self.assertIsNone(self.update(1.12).center)
 
-    def test_failed_reverification_discards_the_previously_confirmed_head(self):
-        self.confirmed()
+    def test_failed_reverification_clears_output_and_confirmation_but_keeps_bounded_association(self):
+        original = self.confirmed()
+        last = self.tracker._last
         self.verifier.verify.return_value = False
         rejected = self.update(1.26)
         self.assertIsNone(rejected.center)
@@ -108,6 +184,130 @@ class FaceVerificationTrackerTest(unittest.TestCase):
         self.assertFalse(rejected.verified)
         self.assertEqual(rejected.state, "unverified")
         self.assertEqual(rejected.source, "face")
+        self.assertIs(self.tracker._last, last)
+        self.assertEqual(self.tracker._last_at, 1.12)
+        self.assertEqual(self.tracker._track_id, original.track_id)
+        self.assertEqual(self.tracker._frames, 0)
+        self.assertIsNone(self.tracker._verified_at)
+        self.assertIsNone(self.tracker._verified_box)
+        self.verifier.verify.return_value = True
+        for at in (1.30, 1.36):
+            pending = self.update(at)
+            self.assertFalse(pending.verified)
+            self.assertIsNone(pending.center)
+        fresh = self.update(1.42)
+        self.assertTrue(fresh.verified)
+        self.assertEqual(fresh.track_id, original.track_id)
+        self.assertEqual(self.verifier.verify.call_count, 5)
+
+    def test_rejected_frames_cannot_extend_the_confirmed_association_lifetime(self):
+        original = self.confirmed()
+        self.verifier.verify.return_value = False
+        for at in (1.26, 1.32, 1.44):
+            rejected = self.update(at)
+            self.assertIsNone(rejected.center)
+            self.assertIsNone(rejected.track_id)
+            self.assertFalse(rejected.verified)
+            self.assertEqual(self.tracker._last_at, 1.12)
+        self.update(1.48)
+        self.assertIsNone(self.tracker._last_at)
+        self.assertIsNone(self.tracker._track_id)
+        self.verifier.verify.return_value = True
+        pending = self.update(1.54)
+        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertFalse(pending.verified)
+
+    def test_unconfirmed_track_does_not_get_a_reverification_failure_grace_period(self):
+        original = self.update(1.0)
+        self.verifier.verify.return_value = False
+        rejected = self.update(1.26)
+        self.assertIsNone(rejected.track_id)
+        self.assertIsNone(self.tracker._last)
+        self.verifier.verify.return_value = True
+        pending = self.update(1.32)
+        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertFalse(pending.verified)
+
+    def test_recovery_failure_restarts_confirmation_without_accepting_the_rejected_frame(self):
+        original = self.confirmed()
+        self.verifier.verify.return_value = False
+        self.update(1.26)
+        self.verifier.verify.return_value = True
+        self.update(1.30)
+        self.update(1.36)
+        self.verifier.verify.return_value = False
+        rejected = self.update(1.42)
+        self.assertIsNone(rejected.track_id)
+        self.assertEqual(self.tracker._last_at, 1.36)
+        self.assertEqual(self.tracker._frames, 0)
+        self.verifier.verify.return_value = True
+        for at in (1.48, 1.54):
+            self.assertFalse(self.update(at).verified)
+        fresh = self.update(1.60)
+        self.assertTrue(fresh.verified)
+        self.assertEqual(fresh.track_id, original.track_id)
+
+    def test_spatial_jump_during_reverification_wait_replaces_the_association(self):
+        original = self.confirmed()
+        self.verifier.verify.return_value = False
+        self.update(1.26)
+        self.verifier.verify.return_value = True
+        jumped = replace(FACE, center=(0.8, 0.5), box=(0.7, 0.3, 0.9, 0.7))
+        pending = self.update(1.30, jumped)
+        self.assertNotEqual(pending.track_id, original.track_id)
+        self.assertFalse(pending.verified)
+        self.assertIsNone(pending.center)
+
+    def test_verifier_exception_during_recovery_discards_the_association_and_disables_verifier(self):
+        self.confirmed()
+        self.verifier.verify.return_value = False
+        self.update(1.26)
+        self.verifier.verify.side_effect = RuntimeError("inference failed")
+        with self.assertLogs("so101_human_follow.pose_detector", level="WARNING"):
+            rejected = self.update(1.30)
+        self.assertEqual(rejected.state, "unavailable")
+        self.assertIsNone(rejected.center)
+        self.assertIsNone(rejected.box)
+        self.assertIsNone(rejected.track_id)
+        self.assertIsNone(self.tracker._last)
+        self.assertIsNone(self.tracker._track_id)
+        self.assertIsNone(self.tracker.verifier)
+        self.verifier.close.assert_called_once()
+
+    def test_ambiguous_and_invalid_time_still_discard_a_paused_association(self):
+        for at, candidate in ((1.30, _HeadObservation(source="ambiguous")),
+                              (1.12, FACE), (1.10, FACE), (float("nan"), FACE)):
+            with self.subTest(at=at, source=candidate.source):
+                self.tracker.reset()
+                self.verifier.verify.return_value = True
+                original = self.confirmed()
+                self.verifier.verify.return_value = False
+                self.update(1.26)
+                rejected = self.update(at, candidate)
+                self.assertIsNone(rejected.center)
+                self.assertIsNone(self.tracker._last)
+                self.verifier.verify.return_value = True
+                self.assertNotEqual(self.update(1.40).track_id, original.track_id)
+
+    def test_reverification_transition_logs_are_bounded_and_omit_face_coordinates(self):
+        original = self.confirmed()
+        with self.assertLogs("so101_human_follow.pose_detector", level="INFO") as captured:
+            self.verifier.verify.return_value = False
+            for at in (1.26, 1.30, 1.34):
+                self.update(at)
+            self.verifier.verify.return_value = True
+            for at in (1.38, 1.44, 1.50):
+                self.update(at)
+        entries = [entry for entry in captured.output if "face track transition" in entry]
+        self.assertEqual(len(entries), 2, "repeated rejected frames must not spam transition logs")
+        self.assertIn("reason=reverification_failed", entries[0])
+        self.assertIn("reason=reconfirmed", entries[1])
+        for entry in entries:
+            self.assertIn(f"old_track={original.track_id}", entry)
+            self.assertIn(f"new_track={original.track_id}", entry)
+            self.assertIn("gap_s=", entry)
+            self.assertNotIn(str(FACE.center), entry)
+            self.assertNotIn(str(FACE.box), entry)
 
     def test_changed_face_size_requires_early_reverification(self):
         self.confirmed()

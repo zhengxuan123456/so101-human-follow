@@ -66,6 +66,7 @@ class RobotSettings:
     control_hz: float
     max_relative_target: float | dict[str, float]
     disable_torque_on_disconnect: bool
+    agent_excluded_joints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,13 @@ def _relative_target(raw: Any) -> float | dict[str, float]:
     if isinstance(raw, dict):
         return _float_dict(raw)
     return float(raw)
+
+
+def _agent_exclusions(raw: Any) -> tuple[str, ...]:
+    if (not isinstance(raw, (list, tuple)) or any(not isinstance(joint, str) for joint in raw)
+            or len(set(raw)) != len(raw) or not set(raw) < set(ALL_JOINTS)):
+        raise ValueError("robot.agent_excluded_joints must list unique known joints and leave an active joint.")
+    return tuple(raw)
 
 
 def load_config(path: str | Path) -> AppConfig:
@@ -189,6 +197,7 @@ def load_config(path: str | Path) -> AppConfig:
             control_hz=float(robot_raw["control_hz"]),
             max_relative_target=_relative_target(robot_raw["max_relative_target"]),
             disable_torque_on_disconnect=bool(robot_raw["disable_torque_on_disconnect"]),
+            agent_excluded_joints=_agent_exclusions(robot_raw.get("agent_excluded_joints", [])),
         ),
         mapping=MappingSettings(
             controlled_joints=tuple(mapping_raw["controlled_joints"]),
@@ -227,6 +236,7 @@ def load_config(path: str | Path) -> AppConfig:
 
 
 def validate_config(config: AppConfig) -> None:
+    _agent_exclusions(config.robot.agent_excluded_joints)
     controlled = set(config.mapping.controlled_joints)
     fixed = set(config.mapping.fixed_joints.names)
     expected = set(ALL_JOINTS)

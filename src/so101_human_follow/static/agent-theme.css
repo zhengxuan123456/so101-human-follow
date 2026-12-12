@@ -391,6 +391,24 @@ summary:focus-visible {
   width: min(1560px, calc(100% - 28px));
 }
 
+.companion-workspace-dialog .companion-attention-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  flex-wrap: wrap;
+  background: var(--surface, #f8fbff);
+}
+
+.companion-header-status {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--muted, #687b94);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.companion-header-status.is-error { color: var(--danger, #d93653); }
+
 .companion-workspace-dialog .mode-dialog-shell {
   grid-template-columns: minmax(0, 1.35fr) minmax(400px, 1fr);
 }
@@ -1584,3 +1602,24 @@ footer {
     animation: none;
   }
 }
+
+.agentic-settings,
+.companion-diagnostics {
+  margin-block: 16px;
+  padding: 16px;
+  border: 1px solid var(--line, #dce3ef);
+  border-radius: 16px;
+  background: var(--surface, #fff);
+  overflow-wrap: anywhere;
+}
+
+.agentic-settings h3 { margin-top: 0; }
+.agentic-settings .companion-check { margin-block: 12px 8px; }
+.agentic-settings .agentic-note,
+.companion-diagnostics p {
+  margin-block: 8px;
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+.agentic-settings [role="status"] { margin-bottom: 0; }

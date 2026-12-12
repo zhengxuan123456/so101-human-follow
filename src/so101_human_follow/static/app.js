@@ -4,6 +4,7 @@
   const CLIENT_KEY = "so101-human-follow-client-id";
   const DEFAULT_WRIST_CAMERA = "icspring camera";
   const COMPANION_CAMERA_TIMEOUT_MS = 12_000;
+  const READ_REQUEST_TIMEOUT_MS = 5_000;
   const POLL_INTERVAL_MS = 500;
   const ACTION_COUNTDOWN_SECONDS = 3;
   const ARM_ACQUIRE_TIMEOUT_SECONDS = 30;
@@ -11,6 +12,9 @@
   const clientId = getClientId();
   let currentState = null;
   let pollingPromise = null;
+  let statusReadError = "";
+  // Retain ownership only for the existing best-effort page-leave cleanup.
+  let lastKnownOperator = false;
   let busy = false;
   let pendingCommand = null;
   let videoFailed = false;
@@ -22,6 +26,11 @@
   let companionStart = null;
   let companionWasEnabled = false;
   let companionCommandError = "";
+  let bodyRecoveryRequestPending = false;
+  let bodyRecoveryCommandError = "";
+  let companionAutoIntent = false;
+  let companionAutoQueued = false;
+  let companionAutoGeneration = 0;
   let gazeCommand = null;
   let gazeCommandError = "";
   let gazeRequestSequence = 0;
@@ -44,6 +53,7 @@
     videoDialog: byId("videoFollowDialog"),
     cameraPanel: byId("cameraPanel"),
     cameraPanelTitle: byId("cameraPanelTitle"),
+    cameraPanelKicker: byId("cameraPanelKicker"),
     videoCameraSlot: byId("videoCameraSlot"),
     companionCameraSlot: byId("companionCameraSlot"),
     videoFeed: byId("videoFeed"),
@@ -66,9 +76,13 @@
     companionRobotStatus: byId("companionRobotStatus"),
     companionBadge: byId("companionBadge"),
     companionStatus: byId("companionStatus"),
+    companionBodyFeedback: byId("companionBodyFeedback"),
+    companionBodyRecoveryButton: byId("companionBodyRecoveryButton"),
+    companionBodyRecoveryStatus: byId("companionBodyRecoveryStatus"),
     companionUnoccupied: byId("companionUnoccupied"),
     companionToggleButton: byId("companionToggleButton"),
     gazeCalibrationBadge: byId("gazeCalibrationBadge"),
+    gazeFaceStatus: byId("gazeFaceStatus"),
     gazeCalibrationStartButton: byId("gazeCalibrationStartButton"),
     gazeCalibrationCancelButton: byId("gazeCalibrationCancelButton"),
     gazeCalibrationProgress: byId("gazeCalibrationProgress"),
@@ -219,6 +233,8 @@
   }
 
   function render(state) {
+    // A late command response must not unlock controls using an old snapshot.
+    if (statusReadError) state = { ...state, operator: false };
     currentState = state;
     const robotState = state.robot_state || "UNKNOWN";
     const previewState = state.preview_state || "UNKNOWN";
@@ -267,7 +283,7 @@
     );
     setBadge(
       elements.armBadge,
-      state.armed ? "ARMED · 正在跟随" : "DISARMED · 未跟随",
+      state.armed ? "ARMED · 正在跟随" : state.companion?.enabled ? "主动陪伴已开启" : "DISARMED · 未跟随",
       state.armed ? "armed" : "safe",
     );
     const previewLabels = {
@@ -280,7 +296,9 @@
     elements.globalMessage.textContent = state.error || (
       countdownCancelled
         ? "控制权、连接或识别状态发生变化，倒计时已自动取消。"
-        : state.message || "后台运行中"
+        : state.companion?.enabled && !elements.companionWorkspaceDialog.open
+          ? `主动陪伴已开启，收起窗口后继续运行。${state.companion.reason || ""} 需要停止时点击「立即停止机械臂动作」。`
+          : state.message || "后台运行中"
     );
     elements.globalMessage.classList.toggle(
       "is-error",
@@ -288,7 +306,8 @@
     );
     elements.globalMessage.classList.toggle("is-armed", Boolean(state.armed));
 
-    const headVisible = Boolean(state.companion?.head_visible);
+    const gazeFaceReady = state.companion?.gaze?.face_ready;
+    const headVisible = typeof gazeFaceReady === "boolean" ? gazeFaceReady : Boolean(state.companion?.head_visible);
     elements.poseDot.classList.toggle("is-good", poseValid || headVisible);
     elements.poseDot.classList.toggle("is-bad", !poseValid && !headVisible);
     const channelLabels = {
@@ -306,7 +325,11 @@
     elements.poseSummary.textContent = headVisible ? `头部已定位${gazeSummary ? ` · ${gazeSummary}` : ""}` : validChannels.length
       ? `有效：${validChannels.map((name) => channelLabels[name] || name).join("、")}`
       : "暂无有效控制通道";
-    elements.frameAge.textContent = `帧延迟 ${formatAge(state.frame_age_s)}`;
+    const gaze = state.companion?.gaze;
+    const captureAge = gaze?.capture_age_s === undefined ? state.frame_age_s : gaze.capture_age_s;
+    elements.frameAge.textContent = `帧延迟 ${formatAge(captureAge)}`;
+    elements.frameAge.title = gaze?.processing_latency_s === undefined ? "" :
+      `从相机采集至今；图像处理耗时 ${formatAge(gaze.processing_latency_s)}`;
     elements.poseReason.textContent = headVisible ? "已定位头部" : translatePoseReason(state.pose_reason);
     elements.peopleCount.textContent = !state.people_count && headVisible ? "1（头部）" : state.people_count ?? "—";
     elements.validStreak.textContent = state.valid_streak ?? "—";
@@ -593,6 +616,7 @@
       elements.videoFallback.hidden = true;
       elements.videoFeed.hidden = false;
     }
+    if (statusReadError) showStatusReadError();
     window.dispatchEvent(new Event("so101:follower-state"));
   }
 
@@ -603,7 +627,9 @@
   function mountCameraPanel(slot) {
     slot.append(elements.cameraPanel);
     elements.cameraPanelTitle.textContent = elements.companionWorkspaceDialog.open
-      ? "腕部相机画面" : "实时人体与手部姿态";
+      ? "机械臂相机 · 人脸与手势" : "实时人体与手部姿态";
+    elements.cameraPanelKicker.textContent = elements.companionWorkspaceDialog.open
+      ? "CAMERA · FACE + HAND" : "CAMERA · POSE + HAND";
     cameraRetainedForCompanion = false;
     disconnectCameraAfterConnect = false;
     void refreshCameraDevices();
@@ -677,29 +703,42 @@
   }
 
   function renderGazeCalibration(state) {
+    if (statusReadError) { showStatusReadError(); return; }
     const gaze = state.companion?.gaze;
+    const faceReady = typeof gaze?.face_ready === "boolean" ? gaze.face_ready : state.companion?.head_visible;
+    elements.gazeFaceStatus.textContent = faceReady ? "已识别人脸" :
+      gaze?.face_reason || "等待腕部相机画面。";
     const active = gazeCalibrationActive(state);
     const preparing = gazePreparing(state);
+    const preparationLabel = {
+      waiting_robot: "等待机械臂", waiting_motion: "等待当前操作结束",
+      waiting_camera: "等待相机", waiting_pose: "等待姿态调整",
+      waiting_distance: "等待距离调整", waiting_face: "等待人脸",
+      stabilizing: "正在采集",
+    }[gaze?.phase] || "等待准备";
     const countdownLabel = active && gaze?.phase === "countdown"
       ? `${Math.max(0, Math.ceil(Number(gaze.countdown_remaining) || 0))}秒后开始找脸` : "";
+    const waitingFrame = active && gaze?.phase === "waiting_frame";
+    const waitingFeedback = active && gaze?.phase === "waiting_feedback";
+    const samplingMeasured = active && gaze?.phase === "sampling_measured";
     const calibrationIssue = {
       calibration_range_mismatch: "需检查舵机校准",
-      calibration_read_failed: "无法读取舵机位置",
+      calibration_read_failed: "无法读取舵机反馈",
     }[gaze?.phase];
     const issueReason = calibrationIssue && (gaze.reason || (gaze.phase === "calibration_range_mismatch"
-      ? "当前姿态超出舵机校准记录，需要先检查舵机校准。" : "无法读取原始舵机位置，未开始探测。"));
+      ? "当前姿态超出舵机校准记录，需要先检查舵机校准。" : "无法读取舵机反馈，已停止标定。"));
     const labels = {
-      uncalibrated: "未标定", ready: "已标定", calibrating: "标定中", waiting: "等待准备", preparing: "等待准备",
+      uncalibrated: "待设置", ready: "设置完成", calibrating: "设置中", waiting: "等待准备", preparing: "等待准备",
       fault: gaze?.calibrated ? "注视已暂停" : "标定未完成", pose_changed: "姿态变化", camera_changed: "相机变化",
       holding: "保持中", tracking: "正在纠偏", centered: "已居中",
     };
     const needsAttention = Boolean(calibrationIssue) || ["fault", "pose_changed", "camera_changed"].includes(gaze?.state);
-    const activeLabel = gazeCommand === "start" && !gaze?.calibrating ? "正在启动" : countdownLabel ? "准备开始" : preparing ? "等待准备" : "标定中";
+    const activeLabel = gazeCommand === "start" && !gaze?.calibrating ? "正在启动" : countdownLabel ? "准备开始" : waitingFrame ? "保持位置 · 等待新画面" : waitingFeedback ? "等待舵机反馈" : samplingMeasured ? "采集标定数据" : preparing ? preparationLabel : "标定中";
     setBadge(elements.gazeCalibrationBadge, calibrationIssue || (active ? activeLabel : labels[gaze?.state] || "未标定"),
       needsAttention ? "warning" : gaze?.calibrated ? "safe" : "muted");
     let blockedReason = "";
     if (!gaze) blockedReason = "正在读取注视标定状态，请确认本地服务已更新。";
-    else if (!state.operator) blockedReason = "请先取得本页的机械臂控制权。";
+    else if (!state.operator) blockedReason = "当前页面为只读。请关闭其他控制台标签页，仅保留本页；控制权释放后按钮会自动恢复。";
     else if (state.companion.enabled) blockedReason = "请先暂停陪伴，再进行注视方向标定。";
     else if (state.armed || state.agent_motion?.active || state.teach_active || state.neutral_collecting ||
         state.release_pending || state.base_calibration?.active ||
@@ -710,8 +749,8 @@
     elements.gazeCalibrationStartButton.title = active ? "正在进行标定" : blockedReason;
     const lastFailure = gazeCommandError || gaze?.save_error || (gaze?.state === "fault" ? gaze.reason : "");
     elements.gazeCalibrationStartButton.textContent = gazeCommand === "start" ? "正在启动标定…" :
-      active ? countdownLabel || (preparing ? "正在准备…" : "正在标定…") :
-      gaze?.calibrated ? "重新标定注视方向" : lastFailure || needsAttention ? "重试注视标定" : "开始注视标定";
+      active ? countdownLabel || (waitingFrame ? "等待新画面…" : waitingFeedback ? "等待舵机跟上…" : samplingMeasured ? "采集实测位置…" : preparing ? `${preparationLabel}…` : "正在标定…") :
+      gaze?.calibrated ? "重新设置左右跟脸" : lastFailure || needsAttention ? "重试左右跟脸设置" : "设置左右跟脸";
     elements.gazeCalibrationCancelButton.disabled = !active || gazeCommand === "cancel" ||
       !state.operator || state.release_pending;
     elements.gazeCalibrationCancelButton.hidden = !active;
@@ -720,30 +759,154 @@
     elements.gazeCalibrationProgress.hidden = !active || preparing || Boolean(calibrationIssue);
     elements.gazeCalibrationProgress.value = progress;
     elements.gazeCalibrationProgress.setAttribute("aria-valuenow", String(progress));
+    const horizontal = gaze?.mode === "horizontal";
+    const stageLabels = horizontal ? {
+      baseline: "1/3 · 记录起点", probe_yaw: "2/3 · 测量左右响应", return_yaw: "3/3 · 验证左右回程",
+    } : {};
+    const stageLabel = stageLabels[gaze?.stage || gaze?.phase];
+    if (horizontal && !active && !gazeCommand) {
+      elements.gazeCalibrationStartButton.textContent = gaze?.calibrated ? "重新设置左右跟脸" : "设置左右跟脸";
+    }
+    elements.gazeCalibrationProgress.setAttribute("aria-valuetext", stageLabel || `${progress}%`);
     const message = issueReason || (active
       ? countdownLabel || gaze?.reason || (preparing ? "等你入镜。" : "正在标定，请保持自然姿态。")
       : blockedReason || (lastFailure && !gaze?.calibrated
-        ? "上次未完成，可以重试。"
+        ? lastFailure
         : needsAttention ? gaze.reason || "标定已失效，请重新标定注视方向。"
-        : gaze?.calibrated ? gaze.reason || "注视方向已标定，可以开始陪伴。"
+        : gaze?.calibrated ? (state.companion.enabled ? "跟脸设置已保存，跟脸陪伴正在运行。" :
+          "跟脸设置已完成，还没有开始跟随。请点击「开始主动陪伴」。")
         : "准备好后点击开始。"));
-    elements.gazeCalibrationStatus.textContent = message;
+    elements.gazeCalibrationStatus.textContent = active && stageLabel ? `${stageLabel}：${message}` : message;
     elements.gazeCalibrationStatus.classList.toggle("is-error", Boolean(calibrationIssue) || (!active && (Boolean(blockedReason && state.error) || (!blockedReason && needsAttention))));
     const rawDetails = calibrationIssue ? gazeRawCalibrationDetails(gaze) : "";
-    const history = calibrationIssue ? [issueReason, rawDetails].filter(Boolean).join(" ") : lastFailure || "";
+    const history = calibrationIssue ? [issueReason, rawDetails].filter(Boolean).join(" ") :
+      (preparing ? gaze.preparation_detail : lastFailure) || "";
     elements.gazeCalibrationLastErrorDetails.hidden = !history;
-    elements.gazeCalibrationLastErrorSummary.textContent = calibrationIssue ? "查看舵机校准检查记录" : "查看上次标定未完成的原因";
+    elements.gazeCalibrationLastErrorSummary.textContent = calibrationIssue ? "查看舵机校准检查记录" :
+      preparing ? "查看当前等待原因" : "查看上次标定未完成的原因";
     elements.gazeCalibrationLastError.textContent = history;
     const validError = Array.isArray(gaze?.error) && gaze.error.length === 2 && gaze.error.every(Number.isFinite);
     elements.gazeCenterError.hidden = !validError;
     if (validError) {
       const [x, y] = gaze.error;
-      elements.gazeCenterError.textContent = `人脸距中央：水平 ${Math.abs(x * 100).toFixed(1)}%${x < 0 ? "（左）" : x > 0 ? "（右）" : ""} · 垂直 ${Math.abs(y * 100).toFixed(1)}%${y < 0 ? "（上）" : y > 0 ? "（下）" : ""}`;
+      elements.gazeCenterError.textContent = horizontal
+        ? `左右偏差：${Math.abs(x * 100).toFixed(1)}%${x < 0 ? "（左）" : x > 0 ? "（右）" : ""} · 当前为左右跟随模式`
+        : `人脸距中央：水平 ${Math.abs(x * 100).toFixed(1)}%${x < 0 ? "（左）" : x > 0 ? "（右）" : ""} · 垂直 ${Math.abs(y * 100).toFixed(1)}%${y < 0 ? "（上）" : y > 0 ? "（下）" : ""}`;
     }
   }
 
-  function renderCompanion(state) {
+  function companionObservingTarget(companion) {
+    if (companion?.autonomous && companion?.state === "body_idle") return false;
+    return companion?.state === "observing_target" || companion?.gaze?.state === "observing_target" ||
+      companion?.gaze?.diagnostics?.fault_code === "target_observation_unresolved";
+  }
+
+  function companionAttentionMessage(state) {
     const companion = state.companion;
+    const status = companion.state;
+    if (["waiting_camera", "camera_required", "waiting_scale", "ambiguous", "too_close", "search_blocked", "range_blocked", "gaze_required"].includes(status)) {
+      return companion.reason || "跟脸暂时暂停，请查看相机连接和运动范围。";
+    }
+    if (companion.social_motion?.active) {
+      const feedback = companion.body_feedback?.state;
+      const measured = feedback === "moving" ? "编码器已确认关节响应。" : feedback === "commanded"
+        ? "目标已发送，正在等待实测响应。" : "正在按技能节奏进入、停留和回位。";
+      return `正在完成身体互动技能，${measured}结束后继续跟脸陪伴；你说话或输入文字时会优先处理。`;
+    }
+    if (companion.autonomous && ["moving", "body_idle", "searching"].includes(status) &&
+        companion.reason && companion.reason !== "陪伴模式已关闭。") {
+      return companion.reason + (status === "moving"
+        ? "手势可靠时，夹爪与末端分别跟随手势；看不清时对应通道保持。" : "");
+    }
+    if (companionObservingTarget(companion)) {
+      if (companion.gaze?.diagnostics?.fault_code === "target_observation_unresolved") {
+        return "暂时无法确认人脸与镜头的相对移动，我会保持并继续观察，反馈可靠后恢复跟随。";
+      }
+      return companion.gaze?.reason || companion.reason || "正在观察人脸变化，保持当前位置，反馈可靠后恢复跟随。";
+    }
+    if (status === "holding") {
+      return companion.reason || companion.gaze?.reason || "跟脸暂时暂停，保持当前位置。";
+    }
+    if (state.agent_motion?.active || status === "waiting_motion" || status === "responding") {
+      return "正在用互动动作回应你，互动动作结束后我会继续看着你。";
+    }
+    if (status === "cooldown") {
+      return "互动动作结束了，我准备继续看着你。";
+    }
+    if (status === "search_rest") {
+      return companion.reason || "暂时没找到你，我先休息一会儿，随后再在原范围内找你。";
+    }
+    const directions = companion.allow_vertical_search ? "左右、上下" : "左右";
+    const away = companion.allow_unoccupied_idle
+      ? `暂时看不到你时，我会在允许范围内小幅${directions}找你。`
+      : "暂时看不到你时，我会留在原位等你。";
+    if (status === "moving") {
+      const expression = companion.autonomous
+        ? "手势可靠时，夹爪会跟随张手握拳，末端会小幅跟随手掌转动；看不清时对应通道保持。水平跟脸不使用腕部 ID4，有余量的多轴互动技能可按配置使用它。" : "";
+      return `我会看着你，随你的脸左右转动。${expression}${away}你也可以用文字或语音和我互动，动作结束后继续陪伴。`;
+    }
+    if (status === "searching") {
+      return companion.allow_unoccupied_idle
+        ? `暂时没看到你，我正在小幅${directions}找你。看到你后会继续跟着你。`
+        : "暂时没看到你，我会留在原位等你回来。";
+    }
+    if (["checking_presence", "waiting_person", "waiting_face"].includes(status)) {
+      return `我在等你看向镜头。${away}`;
+    }
+    return companion.reason || "跟脸陪伴已开启。";
+  }
+
+  function renderBodyFeedback(state) {
+    const element = elements.companionBodyFeedback;
+    if (!element) return;
+    const social = state.companion?.social_motion;
+    const feedback = social?.fault || state.companion?.body_feedback;
+    const fullBody = Boolean(social?.active || social?.fault);
+    const labels = {
+      idle: "身体：本轮尚未发送肩肘动作。",
+      commanded: "身体：已发送肩肘目标，等待实测位置变化。",
+      moving: "身体：实测肩肘正在响应。",
+      holding: "身体：正在保持姿态。",
+      stalled: "身体：肩肘已暂停并保持，可检查恢复。",
+    };
+    const jointNames = {
+      "shoulder_pan.pos": "底座 ID1", "shoulder_lift.pos": "肩部 ID2", "elbow_flex.pos": "肘部 ID3",
+      "wrist_flex.pos": "俯仰 ID4", "wrist_roll.pos": "末端 ID5", "gripper.pos": "夹爪 ID6",
+    };
+    const details = Object.entries(feedback?.per_joint || {}).flatMap(([joint, value]) => {
+      if (!value || !Number.isFinite(value.measured) || !Number.isFinite(value.target)) return [];
+      return [`${jointNames[joint] || joint}：目标 ${value.target.toFixed(2)}，实测 ${value.measured.toFixed(2)}`];
+    });
+    const socialLabels = {
+      idle: "全身互动：等待本轮技能目标。", commanded: "全身互动：已发送目标，等待实测位置变化。",
+      moving: "全身互动：编码器已确认关节响应。", holding: "全身互动：正在按技能节奏保持姿态。",
+      stalled: "全身互动：已暂停并保持，详情已记录到日志。",
+    };
+    let message = !state.robot_connected ? "身体：机械臂未连接。"
+      : (fullBody ? socialLabels : labels)[feedback?.state] || "身体实测反馈待更新。";
+    // Background fault evidence stays in backend logs; retain only the real
+    // paused state here so status polling does not repeat a red alarm.
+    if (details.length && feedback?.state !== "stalled") message += ` ${details.join("；")}。`;
+    if (state.robot_connected && state.companion?.enabled && !fullBody && feedback?.state !== "stalled" &&
+        state.companion?.trajectory_feedback?.state === "waiting_feedback") {
+      message += " 动作进度正在等待肩肘实测反馈。";
+    }
+    if (feedback?.state !== "stalled" && fullBody && social?.active && state.agent_motion?.measured_excursion) {
+      const excursion = Object.entries(state.agent_motion.measured_excursion).flatMap(([joint, value]) =>
+        jointNames[joint] && Number.isFinite(value) && value > 0 ? [`${jointNames[joint]} ${value.toFixed(2)}`] : []);
+      if (excursion.length) message += ` 本轮最大实测位移（归一化单位）：${excursion.join("、")}。`;
+    }
+    element.textContent = message;
+    element.classList.remove("is-error");
+  }
+
+  function renderCompanion(state) {
+    if (statusReadError) { showStatusReadError(); return; }
+    const companion = state.companion;
+    renderBodyFeedback(state);
+    const bodyStalled = state.robot_connected && (companion?.body_feedback?.state === "stalled" ||
+      companion?.social_motion?.fault?.state === "stalled");
+    const bodyPairStalled = companion?.body_feedback?.state === "stalled" && !companion?.social_motion?.fault;
     const gazeCalibrating = gazeCalibrationActive(state);
     const gazeReady = Boolean(companion?.gaze?.calibrated) && !gazeCalibrating;
     const enabled = Boolean(companion?.enabled);
@@ -753,11 +916,31 @@
     const releasingCamera = state.preview_state === "STOPPING" || cameraCommand === "disconnect";
     const robotFault = state.robot_state === "FAULT" || (state.robot_connected && Boolean(state.error));
     const robotReady = state.robot_connected && state.robot_state === "CONNECTED_DISARMED";
+    if (!state.operator || robotFault || companionWasEnabled && !enabled ||
+        ["fault", "pose_changed"].includes(companion?.gaze?.state)) cancelCompanionAutoStart();
     const rangeState = state.safe_range?.state;
     const robotBusy = state.neutral_collecting || state.release_pending || state.agent_motion?.active ||
       state.teach_active || state.base_calibration?.active || (rangeState && rangeState !== "IDLE") ||
       neutralCountdownTimer !== null || armCountdownTimer !== null || gazeCalibrating;
     const writable = Boolean(companion && state.operator && state.robot_allowed && !busy && !companionStart);
+    const bodyRecovery = companion?.body_recovery || {};
+    const bodyRecoveryActive = Boolean(bodyRecovery.active);
+    if (elements.companionBodyRecoveryButton) {
+      const showRecovery = bodyPairStalled || bodyRecoveryActive || bodyRecovery.state === "failed" ||
+        ["complete", "completed"].includes(bodyRecovery.state) || bodyRecoveryRequestPending;
+      elements.companionBodyRecoveryButton.hidden = !showRecovery;
+      elements.companionBodyRecoveryButton.disabled = !writable || !enabled || !robotReady || robotFault ||
+        robotBusy || !gazeReady || !bodyRecovery.can_recover || bodyRecoveryActive || bodyRecoveryRequestPending;
+      elements.companionBodyRecoveryButton.textContent = bodyRecoveryActive || bodyRecoveryRequestPending
+        ? "正在检查肩肘响应…" : "检查并恢复肩肘";
+      const recoveryMessage = bodyRecovery.state === "failed"
+        ? "检查未通过，肩肘继续暂停，详情已记录到日志。" : bodyRecovery.reason;
+      elements.companionBodyRecoveryButton.title = recoveryMessage || "";
+      elements.companionBodyRecoveryStatus.hidden = !showRecovery;
+      elements.companionBodyRecoveryStatus.textContent = bodyRecoveryCommandError || recoveryMessage ||
+        "点击会在原安全范围内做一次小幅往返检查；确认活动范围无人、无障碍后再开始。检查通过才恢复肩肘，停止按钮随时可用。";
+      elements.companionBodyRecoveryStatus.classList.toggle("is-error", Boolean(bodyRecoveryCommandError));
+    }
     elements.companionFollowerPort.value = elements.followerPort.value;
     elements.companionFollowerPort.disabled = elements.followerPort.disabled || Boolean(companionStart);
     elements.companionConnectButton.disabled = elements.connectButton.disabled || Boolean(companionStart);
@@ -770,27 +953,37 @@
     elements.companionRobotStatus.textContent = connectionMessage;
     elements.companionRobotStatus.classList.toggle("is-error", Boolean(state.error));
     const labels = {
-      off: "已关闭",
+      off: "尚未开始跟脸",
       waiting_camera: "等待相机",
       camera_required: "需要腕部相机",
       ambiguous: "等待单人",
       checking_presence: "确认在场",
       waiting_person: "等待入镜",
-      waiting_face: "等待定位头部",
-      waiting_motion: "等待动作结束",
-      searching: companion?.allow_vertical_search ? "左右、上下找头" : "左右找头",
+      waiting_face: "正在等你",
+      waiting_scale: "等待可靠距离信息",
+      body_idle: "身体陪伴中",
+      waiting_motion: "正在配合互动动作",
+      responding: "正在回应你",
+      searching: companion?.allow_vertical_search ? "左右、上下找你" : "左右找你",
+      search_rest: "稍作休息 · 随后找你",
       search_blocked: "搜索受限",
       range_blocked: "部分关节受限",
       too_close: "距离过近 · 已暂停",
-      cooldown: "等待对话动作",
-      moving: "陪伴动作进行中",
+      cooldown: "准备继续看着你",
+      moving: companion?.gaze?.state === "centered" ? "正在看着你" : "正在跟着你",
+      gaze_required: "跟脸已暂停",
+      holding: "跟脸暂时暂停",
     };
     const status = companion?.state;
+    const observingTarget = companionObservingTarget(companion);
+    const observationLabel = "正在观察人脸";
     const offReason = !enabled && companion?.reason !== "陪伴模式已关闭。" ? companion?.reason : "";
     const fault = Boolean(offReason && /^(陪伴动作已停止|陪伴动作发送失败)/.test(offReason));
-    const label = robotFault ? "从臂故障" : enabled ? labels[status] || "已开启" : fault ? "陪伴已停止" : labels.off;
-    const warning = robotFault || fault ||
-      ["waiting_camera", "camera_required", "ambiguous", "too_close", "search_blocked", "range_blocked"].includes(status);
+    const label = robotFault ? "从臂故障" : bodyRecoveryActive ? "正在检查肩肘" : bodyStalled
+      ? (bodyPairStalled ? "肩肘等待恢复" : "身体互动已暂停") : companion?.social_motion?.active
+      ? "身体互动进行中" : enabled ? (observingTarget ? observationLabel : labels[status] || "跟脸陪伴已开启") : fault ? "跟脸已停止" : labels.off;
+    const warning = robotFault || fault || bodyStalled || (enabled && observingTarget) ||
+      ["waiting_camera", "camera_required", "ambiguous", "too_close", "search_blocked", "range_blocked", "gaze_required", "holding"].includes(status);
     setBadge(elements.companionBadge, label, warning ? "warning" : enabled ? "safe" : "muted");
 
     const configuring = writable && !enabled && !gazeCalibrating;
@@ -804,8 +997,8 @@
     elements.companionToggleButton.disabled = !writable || (!enabled && (
       !robotReady || robotFault || robotBusy || wrongCamera || releasingCamera || cameraCommand === "connect" || !gazeReady
     ));
-    elements.companionEnterButton.textContent = enabled ? "查看陪伴" : "开启陪伴";
-    elements.companionToggleButton.textContent = companionStart ? "正在准备…" : enabled ? "暂停陪伴" : "开始陪伴";
+    elements.companionEnterButton.textContent = enabled ? "查看主动陪伴" : "开启主动陪伴";
+    elements.companionToggleButton.textContent = companionStart ? "正在开启陪伴…" : enabled ? "暂停主动陪伴" : "开始主动陪伴";
 
     let message;
     if (!companion) message = "等待本地陪伴服务就绪。";
@@ -813,26 +1006,33 @@
     else if (robotFault) {
       const recover = state.can_disconnect ? "请先断开从臂，再在此窗口重新连接。" : "请重新连接从臂。";
       message = `从臂故障。 ${state.error || offReason || ""} ${recover}`.replace(/\s+/g, " ").trim();
-    } else if (!state.operator) message = "请先取得本页的机械臂控制权。";
+    } else if (!state.operator) message = "当前页面为只读。请关闭其他控制台标签页，仅保留本页；控制权释放后按钮会自动恢复。";
     else if (gazeCalibrating) message = gazePreparing(state)
-      ? companion.gaze.reason || "等你入镜，完成标定后可开始陪伴。"
-      : "正在标定，完成后可开始陪伴。";
-    else if (companionStart) message = `正在准备腕部相机 ${wristName}，画面就绪后开始陪伴…`;
-    else if (enabled) message = companion.reason || "陪伴模式已开启。";
+      ? companion.gaze.reason || "等你入镜，设置好后再点击「开始主动陪伴」。"
+      : "正在设置跟脸方向，完成后还需点击「开始主动陪伴」。";
+    else if (companionStart) message = `正在准备相机 ${wristName}，画面就绪后开始跟着你…`;
+    else if (bodyRecoveryActive || bodyRecoveryRequestPending) message = bodyRecovery.reason || "正在核对肩肘的目标与实际往返响应，可以随时停止。";
+    else if (bodyStalled) message = companion?.social_motion?.active || companion?.social_motion?.fault
+      ? "身体互动已暂停并保持，详情已记录到日志。"
+      : "肩肘已暂停，跟脸与手势仍按各自状态运行。";
+    else if (companion?.social_motion?.active) message = companionAttentionMessage(state);
+    else if (enabled) message = companionAttentionMessage(state);
     else if (companionCommandError) message = companionCommandError;
+    else if (companionAutoIntent) message = "主动陪伴已选中。请连接机械臂和相机，完成左右跟脸设置；准备好后会自动开始看你、找你。";
     else if (state.armed) message = "结束人体跟随后可开启陪伴模式。";
     else if (robotBusy) message = "等待当前操作完成。";
     else if (!robotReady) message = "请在本界面填写串口并连接机械臂。";
     else if (wrongCamera) message = `请断开当前相机。请连接腕部相机 ${wristName}。`;
     else if (releasingCamera) message = "正在释放相机，请稍候。";
     else if (fault) message = offReason;
-    else if (!gazeReady) message = companion.gaze?.reason || "请先连接腕部相机，在「注视方向标定」中完成标定，再开始陪伴。";
-    else if (!cameraActive) message = `点击「开始陪伴」会自动连接腕部相机 ${wristName}。`;
-    else message = "点击「开始陪伴」即可开始。";
+    else if (!gazeReady) message = companion.gaze?.reason || "先完成「左右跟脸设置」，再点击「开始主动陪伴」。";
+    else if (!cameraActive) message = `跟脸设置已完成，尚未开始跟随。点击「开始主动陪伴」后会连接相机 ${wristName}。`;
+    else message = "跟脸设置已完成，尚未开始跟随。点击「开始主动陪伴」后，我才会持续跟着你的脸。";
     if (elements.companionStatus.textContent !== message) elements.companionStatus.textContent = message;
     elements.companionStatus.classList.toggle("is-error", robotFault || fault || message === companionCommandError);
     elements.companionToggleButton.title = elements.companionToggleButton.disabled ? message : "";
     renderGazeCalibration(state);
+    scheduleCompanionAutoStart(state);
 
     if (cameraRetainedForCompanion && !enabled && !companionStart && !cameraViewOpen()) {
       cameraRetainedForCompanion = false;
@@ -844,6 +1044,30 @@
     }
   }
 
+  function cancelCompanionAutoStart() {
+    companionAutoIntent = false;
+    companionAutoGeneration += 1;
+  }
+
+  function scheduleCompanionAutoStart(state) {
+    if (!companionAutoIntent || companionAutoQueued || companionStart || !elements.companionWorkspaceDialog.open ||
+        state.companion?.enabled || elements.companionToggleButton.disabled ||
+        !cameraIsActive(state) || !state.companion?.camera_ready) return;
+    const generation = companionAutoGeneration;
+    companionAutoQueued = true;
+    queueMicrotask(() => {
+      companionAutoQueued = false;
+      if (!companionAutoIntent || generation !== companionAutoGeneration || companionStart || busy ||
+          !elements.companionWorkspaceDialog.open || elements.companionToggleButton.disabled ||
+          !currentState?.operator || !currentState.companion?.camera_ready ||
+          !currentState.companion.gaze?.calibrated || currentState.companion.enabled) return;
+      // Consume the explicit entry intent before any awaited read or POST.
+      // A failure, STOP, or later off snapshot cannot silently start it again.
+      cancelCompanionAutoStart();
+      void toggleCompanion();
+    });
+  }
+
   function detachVideo() {
     elements.videoFeed.removeAttribute("src");
     elements.videoFeed.hidden = true;
@@ -853,6 +1077,7 @@
   }
 
   function renderCamera(state) {
+    if (statusReadError) { showStatusReadError(); return; }
     const preview = state?.preview_state || "STOPPED";
     const active = cameraIsActive(state);
     const stopping = preview === "STOPPING" || cameraCommand === "disconnect";
@@ -1001,17 +1226,54 @@
     const headers = new Headers(options.headers || {});
     headers.set("X-Client-Id", clientId);
     if (options.body) headers.set("Content-Type", "application/json");
-    const response = await fetch(path, {
-      credentials: "same-origin",
-      cache: "no-store",
-      ...options,
-      headers,
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(payload.error || payload.message || `请求失败：${response.status}`);
+    // Only reads have a deadline. Timing out a POST cannot cancel a motor
+    // command that the backend may already have accepted.
+    const readController = (options.method || "GET").toUpperCase() === "GET"
+      ? new AbortController() : null;
+    const parentSignal = options.signal;
+    const requestSignal = readController?.signal ?? parentSignal;
+    let deadline = null;
+    let timedOut = false;
+    let rejectRead;
+    const interrupted = readController ? new Promise((_, reject) => { rejectRead = reject; }) : null;
+    const abortRead = () => rejectRead(requestSignal.reason || new DOMException("请求已取消", "AbortError"));
+    const parentAbort = () => readController.abort(parentSignal.reason);
+    if (readController) {
+      requestSignal.addEventListener("abort", abortRead, { once: true });
+      if (parentSignal?.aborted) parentAbort();
+      else parentSignal?.addEventListener("abort", parentAbort, { once: true });
+      deadline = window.setTimeout(() => {
+        timedOut = true;
+        readController.abort();
+      }, READ_REQUEST_TIMEOUT_MS);
     }
-    return payload;
+    try {
+      const request = (async () => {
+        const response = await fetch(path, {
+          credentials: "same-origin", cache: "no-store", ...options, headers, signal: requestSignal,
+        });
+        const payload = await response.json().catch(error => {
+          if (readController || requestSignal?.aborted) throw error;
+          return {};
+        });
+        if (!response.ok) {
+          throw new Error(payload.error || payload.message || `请求失败：${response.status}`);
+        }
+        return payload;
+      })();
+      return await (readController ? Promise.race([request, interrupted]) : request);
+    } catch (error) {
+      if (timedOut && !parentSignal?.aborted) {
+        throw Object.assign(new Error("读取后台状态超时，正在重新连接。"), { code: "READ_TIMEOUT" });
+      }
+      throw error;
+    } finally {
+      if (deadline !== null) window.clearTimeout(deadline);
+      if (readController) {
+        requestSignal.removeEventListener("abort", abortRead);
+        parentSignal?.removeEventListener("abort", parentAbort);
+      }
+    }
   }
 
   async function refreshCameraDevices() {
@@ -1069,20 +1331,19 @@
     const request = (async () => {
     try {
       const state = await api("/api/status");
+      if (!state || typeof state !== "object" || typeof state.operator !== "boolean" || !state.robot_state) {
+        throw new Error("后台状态不完整，正在重新连接。");
+      }
+      statusReadError = "";
+      lastKnownOperator = state.operator;
       render(state);
       return state;
     } catch (error) {
+      statusReadError = error.message;
       cancelNeutralCountdown(false);
       cancelArmCountdown(false);
-      elements.connectionState.textContent = "后台连接中断";
-      elements.globalMessage.textContent = `无法读取后台状态：${error.message}`;
-      elements.globalMessage.classList.add("is-error");
-      disableAllControls();
-      if (elements.cameraForm) {
-        detachVideo();
-        elements.videoFallbackTitle.textContent = "无法读取相机状态";
-      }
-      window.dispatchEvent(new Event("so101:follower-state"));
+      if (currentState) render(currentState);
+      else showStatusReadError();
     }
     })();
     pollingPromise = request;
@@ -1099,9 +1360,10 @@
     pendingCommand = path;
     let commandError = null;
     disableAllControls();
-    if ((path === "/api/arm" || path === "/api/neutral" || companionStart) &&
+    if ((path === "/api/arm" || path === "/api/neutral" || path === "/api/companion/body/recover" || companionStart) &&
       currentState?.operator && !currentState.release_pending) {
       elements.stopButton.disabled = false;
+      elements.companionDialogStopButton.disabled = false;
     }
     try {
       const options = { method: "POST" };
@@ -1124,6 +1386,7 @@
   }
 
   function cancelPendingStarts() {
+    cancelCompanionAutoStart();
     cancelNeutralCountdown(false);
     cancelArmCountdown(false);
     companionStart?.abort();
@@ -1152,7 +1415,8 @@
     while (performance.now() < deadline) {
       signal.throwIfAborted();
       if (!state) throw new Error("无法读取本地控制服务状态，请重新开启陪伴。");
-      if (!state.operator || state.motion_epoch !== epoch) throw new DOMException("已取消陪伴启动", "AbortError");
+      if (!state.operator) throw new Error("本页已失去控制权，跟脸启动已取消。请关闭其他控制台标签页，仅保留本页；按钮恢复后重新点击「开始主动陪伴」。");
+      if (state.motion_epoch !== epoch) throw new Error("控制状态已更新，本次跟脸启动已取消。请确认当前操作结束后，重新点击「开始主动陪伴」。");
       if (state.preview_state === "FAULT") throw new Error(state.preview_error || "腕部相机连接失败。");
       if (!cameraIsActive(state)) throw new Error("腕部相机已断开，请重新开启陪伴。");
       if (!wristCameraSelected(state)) throw new Error("当前相机已切换，请连接腕部相机。");
@@ -1165,7 +1429,9 @@
 
   async function toggleCompanion() {
     if (elements.companionToggleButton.disabled) return;
+    cancelCompanionAutoStart();
     companionCommandError = "";
+    bodyRecoveryCommandError = "";
     if (currentState.companion.enabled) {
       companionCommandError = await runCommand("/api/companion", { enabled: false }) || "";
       if (currentState) render(currentState);
@@ -1175,7 +1441,7 @@
     // Calibrating is a separate, explicit motion request. Starting companion
     // behavior must never silently probe the joints or assume motor directions.
     if (!currentState.companion.gaze?.calibrated || gazeCalibrationActive(currentState)) {
-      companionCommandError = "请先完成「注视方向标定」，再开始陪伴。";
+      companionCommandError = "请先完成「左右跟脸设置」，再点击「开始主动陪伴」。";
       render(currentState);
       return;
     }
@@ -1199,14 +1465,48 @@
       if (busy) throw new Error("等待当前操作完成后，请重新开启陪伴。");
       const error = await runCommand("/api/companion", {
         enabled: true, allow_unoccupied_idle: allowUnoccupiedIdle,
-        allow_vertical_search: allowUnoccupiedIdle, expected_epoch: epoch,
+        allow_vertical_search: allowUnoccupiedIdle, autonomous: true, expected_epoch: epoch,
       });
       if (error && !start.signal.aborted) companionCommandError = error;
     } catch (error) {
-      if (!start.signal.aborted && error.name !== "AbortError") companionCommandError = error.message;
+      companionCommandError = start.signal.aborted
+        ? "已取消本次跟脸启动。需要时请重新点击「开始主动陪伴」。"
+        : error.message || "跟脸未能开始，请确认状态后重新点击「开始主动陪伴」。";
     } finally {
       companionStart = null;
       if (currentState) render(currentState);
+    }
+  }
+
+  async function recoverCompanionBody() {
+    if (!elements.companionBodyRecoveryButton || elements.companionBodyRecoveryButton.disabled ||
+        bodyRecoveryRequestPending || !currentState?.operator) return;
+    const epoch = currentState.motion_epoch;
+    bodyRecoveryRequestPending = true;
+    bodyRecoveryCommandError = "";
+    render(currentState);
+    try {
+      // One explicit request. A stale epoch or a lost lease must not be retried.
+      bodyRecoveryCommandError = await runCommand("/api/companion/body/recover", { expected_epoch: epoch }) || "";
+    } finally {
+      bodyRecoveryRequestPending = false;
+      if (currentState) render(currentState);
+    }
+  }
+
+  function showStatusReadError() {
+    cancelCompanionAutoStart();
+    elements.connectionState.textContent = "后台连接中断 · 正在重连";
+    elements.globalMessage.textContent = `无法读取后台状态：${statusReadError}`;
+    elements.globalMessage.classList.add("is-error");
+    disableAllControls();
+    elements.gazeCalibrationStartButton.textContent = "等待后台恢复";
+    elements.gazeFaceStatus.textContent = "人脸状态暂不可用，正在重新连接。";
+    elements.gazeCalibrationStatus.textContent = "状态读取中断，恢复连接后会自动更新。";
+    elements.companionStatus.textContent = "后台状态读取中断，正在重新连接。";
+    if (elements.cameraForm) {
+      detachVideo();
+      elements.videoFallbackTitle.textContent = "无法读取相机状态";
     }
   }
 
@@ -1231,6 +1531,7 @@
       elements.cameraConnectButton,
       elements.cameraDisconnectButton,
       elements.companionToggleButton,
+      elements.companionBodyRecoveryButton,
       elements.companionUnoccupied,
       elements.companionFollowerPort,
       elements.companionConnectButton,
@@ -1253,7 +1554,7 @@
       const result = await api("/api/gaze/calibrate", {
         method: "POST",
         body: JSON.stringify({
-          action, expected_epoch: currentState.motion_epoch, confirmation: CONTROL_CONFIRMATION_CODE,
+          action, mode: "horizontal", expected_epoch: currentState.motion_epoch, confirmation: CONTROL_CONFIRMATION_CODE,
         }),
       });
       if (sequence === gazeRequestSequence && result.companion) {
@@ -1548,8 +1849,27 @@
     if (!elements.companionWorkspaceDialog.open) elements.companionWorkspaceDialog.showModal();
     mountCameraPanel(elements.companionCameraSlot);
     elements.companionWorkspaceDialog.dispatchEvent(new Event("so101:companion-open"));
+    if (!currentState?.companion?.enabled) {
+      companionCommandError = "";
+      companionAutoGeneration += 1;
+      companionAutoIntent = true;
+      elements.companionUnoccupied.checked = true;
+    }
+    if (currentState) renderCompanion(currentState);
   });
   byId("closeCompanionWorkspaceButton").addEventListener("click", () => elements.companionWorkspaceDialog.close());
+  elements.companionWorkspaceDialog.addEventListener("close", () => {
+    const enabled = Boolean(currentState?.companion?.enabled);
+    const cancelStart = !enabled && Boolean(companionStart);
+    cancelCompanionAutoStart();
+    if (!enabled) companionStart?.abort();
+    // Closing an active workspace only hides its controls. Preserve the normal
+    // camera retention and status polling; explicit STOP/pause still stop it.
+    // An unconfirmed start may already have a POST in flight. DISARM advances
+    // its epoch so hiding cannot be undone by an unseen late start.
+    if (currentState?.operator && cancelStart) void stopFollowing();
+    else if (currentState) render(currentState);
+  });
   elements.companionWorkspaceDialog.addEventListener("click", event => {
     if (event.target === elements.companionWorkspaceDialog) elements.companionWorkspaceDialog.close();
   });
@@ -1581,6 +1901,7 @@
     if (currentState) renderCompanion(currentState);
   });
   elements.companionToggleButton.addEventListener("click", () => void toggleCompanion());
+  elements.companionBodyRecoveryButton?.addEventListener("click", () => void recoverCompanionBody());
   elements.gazeCalibrationStartButton.addEventListener("click", () => void requestGazeCalibration("start"));
   elements.gazeCalibrationCancelButton.addEventListener("click", () => void requestGazeCalibration("cancel"));
   byId("agentChatSettingsButton").addEventListener("click", () => byId("openAgentSettingsButton").click());
@@ -1608,7 +1929,7 @@
     elements.videoDialog.addEventListener("close", closeCameraView);
     elements.companionWorkspaceDialog.addEventListener("close", closeCameraView);
     window.addEventListener("pagehide", () => {
-      if (!currentState?.operator || !(cameraIsActive(currentState) || cameraCommand === "connect")) return;
+      if (!(currentState?.operator || lastKnownOperator) || !(cameraIsActive(currentState) || cameraCommand === "connect")) return;
       void api("/api/camera/disconnect", { method: "POST", body: "{}", keepalive: true }).catch(() => {});
     });
   }
@@ -1628,12 +1949,13 @@
   });
 
   function disarmOnLeave() {
+    cancelCompanionAutoStart();
     companionStart?.abort();
     cancelNeutralCountdown(false);
     cancelArmCountdown(false);
     // Send this even while the last known state is DISARMED: it also invalidates an
     // ARM request that may still be queued on the server.
-    if (!currentState?.operator) return;
+    if (!(currentState?.operator || lastKnownOperator)) return;
     if (currentState.base_calibration?.active) {
       fetch("/api/base-calibration/cancel", {
         method: "POST",

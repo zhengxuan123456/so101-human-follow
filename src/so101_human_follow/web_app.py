@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import ipaddress
 import logging
 import math
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import webbrowser
+from contextlib import nullcontext
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -23,8 +25,11 @@ from werkzeug.serving import make_server
 from .agent_actions import MAX_LOCAL_AGENT_ACTIONS
 from .agent_schema import InteractionPlan
 from .agent_service import AgentService
+from .agentic_runtime import AgenticRuntime
+from .robot_trace import trace_event
 from .camera_device import list_camera_names
 from .config import load_config
+from .gaze_storage import gaze_state_path
 from .speech_normalizer import normalize_speech
 from .simulation import ActionLibrary, DeletedActionError, create_simulation_blueprint
 from .speech_synthesis import (
@@ -43,9 +48,9 @@ LOGGER = logging.getLogger(__name__)
 
 
 def configure_backend_logging(project_dir: Path) -> Path:
-    """Write durable backend diagnostics without exposing them in the web UI."""
+    """Write diagnostics beside per-user state, outside the source checkout."""
 
-    log_dir = project_dir / "logs"
+    log_dir = gaze_state_path(project_dir).parent / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "control.log"
     package_logger = logging.getLogger("so101_human_follow")
@@ -55,7 +60,16 @@ def configure_backend_logging(project_dir: Path) -> Path:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if not any(getattr(handler, "name", "") == "so101_file" for handler in package_logger.handlers):
+    file_handlers = [handler for handler in package_logger.handlers if handler.name == "so101_file"]
+    file_handler = next(
+        (
+            handler
+            for handler in file_handlers
+            if isinstance(handler, RotatingFileHandler) and Path(handler.baseFilename) == log_path.resolve()
+        ),
+        None,
+    )
+    if file_handler is None:
         file_handler = RotatingFileHandler(
             log_path,
             maxBytes=5 * 1024 * 1024,
@@ -65,11 +79,20 @@ def configure_backend_logging(project_dir: Path) -> Path:
         file_handler.name = "so101_file"
         file_handler.setFormatter(formatter)
         package_logger.addHandler(file_handler)
-    if not any(getattr(handler, "name", "") == "so101_console" for handler in package_logger.handlers):
+    for previous in file_handlers:
+        if previous is not file_handler:
+            package_logger.removeHandler(previous)
+            previous.close()
+    console_handlers = [handler for handler in package_logger.handlers if handler.name == "so101_console"]
+    if not console_handlers:
         console_handler = logging.StreamHandler(sys.stderr)
         console_handler.name = "so101_console"
         console_handler.setFormatter(formatter)
         package_logger.addHandler(console_handler)
+    else:
+        for duplicate in console_handlers[1:]:
+            package_logger.removeHandler(duplicate)
+            duplicate.close()
     return log_path
 
 
@@ -174,6 +197,7 @@ def create_app(
                 "return_to_neutral",
                 "return_to_action_start",
                 "perform_response_gesture",
+                "perform_social_skill",
                 "wait",
             }:
                 motion_actions.append({"name": action.name, "arguments": arguments})
@@ -272,6 +296,26 @@ def create_app(
             preferences_path=preferences_path,
         )
     app.extensions["so101_agent_service"] = agent_service
+    if hasattr(engine, "_user_interaction_pending") and hasattr(agent_service, "interaction_pending"):
+        engine._user_interaction_pending = agent_service.interaction_pending
+    # Construction is side-effect free: main() starts the worker explicitly.
+    agentic_runtime = None
+    if hasattr(engine, "agentic_observation") and hasattr(engine, "apply_agentic_behavior"):
+        agentic_runtime = AgenticRuntime(
+            observe=engine.agentic_observation, apply=engine.apply_agentic_behavior, service=agent_service,
+        )
+        if hasattr(agent_service, "set_robot_context_provider"):
+            agent_service.set_robot_context_provider(agentic_runtime.context_for_message)
+        if hasattr(agent_service, "set_decision_scene_provider"):
+            agent_service.set_decision_scene_provider(agentic_runtime.scene_for_decision)
+    app.extensions["so101_agentic_runtime"] = agentic_runtime
+
+    def reserve_user_interaction(function):
+        @functools.wraps(function)
+        def reserved(*args, **kwargs):
+            with (agent_service.reserve_interaction() if hasattr(agent_service, "reserve_interaction") else nullcontext()):
+                return function(*args, **kwargs)
+        return reserved
 
     def client_id() -> str:
         value = request.headers.get("X-Client-Id", "")
@@ -426,16 +470,93 @@ def create_app(
             abort(400, "陪伴模式开关需要布尔值。")
         allow_unoccupied_idle = payload.get("allow_unoccupied_idle", False)
         allow_vertical_search = payload.get("allow_vertical_search", False)
+        autonomous = payload.get("autonomous", False)
         expected_epoch = payload.get("expected_epoch")
         if type(allow_unoccupied_idle) is not bool or type(allow_vertical_search) is not bool:
             abort(400, "无人搜索选项需要布尔值。")
+        if type(autonomous) is not bool:
+            abort(400, "主动陪伴选项需要布尔值。")
         if payload["enabled"] and (type(expected_epoch) is not int or expected_epoch < 0):
             abort(400, "请刷新控制状态后开启陪伴模式。")
         return jsonify(engine.set_companion(
             client_id=operator, enabled=payload["enabled"], allow_unoccupied_idle=allow_unoccupied_idle,
             allow_vertical_search=allow_vertical_search,
+            autonomous=autonomous,
             expected_epoch=expected_epoch,
         ))
+
+    @app.post("/api/companion/body/recover")
+    def recover_companion_body():
+        operator = require_operator()
+        payload = request.get_json(silent=True)
+        # The browser requests a checked operation, never supplies motor goals
+        # or an alleged success/proof flag that could clear a fault directly.
+        if (not isinstance(payload, dict) or set(payload) != {"expected_epoch"}
+                or type(payload["expected_epoch"]) is not int or payload["expected_epoch"] < 0):
+            abort(400, "请刷新控制状态后请求肩肘检查。")
+        return jsonify(engine.request_companion_body_recovery(
+            client_id=operator, expected_epoch=payload["expected_epoch"],
+        ))
+
+    @app.get("/api/companion/status")
+    def companion_status():
+        # Passive diagnostics must not take the operator lease or stop a
+        # running interaction when inspected from another local client.
+        client_id()
+        return jsonify(engine.companion_status())
+
+    def public_agentic_status():
+        raw = agentic_runtime.status() if agentic_runtime is not None else {}
+        settings = agent_service.public_settings()
+        # Display the destination without credentials, query parameters or fragments.
+        parsed = urlsplit(str(settings.get("base_url") or ""))
+        host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            port = ""
+        destination = f"{parsed.scheme}://{host}{port}{parsed.path}" if host else ""
+        decision = raw.get("last_decision") or {}
+        observed = decision.get("observed_at")
+        return {
+            "ok": True, "enabled": bool(raw.get("enabled", False)),
+            "vision_enabled": bool(raw.get("vision_enabled", False)),
+            "backend": "langgraph" if raw.get("graph_backend") == "langgraph" else "local",
+            "state": raw.get("state", "unavailable"), "reason_code": raw.get("reason_code"),
+            "behavior": decision.get("behavior"), "decision_id": decision.get("decision_id"),
+            "model_configured": bool(settings.get("configured", False)),
+            "model_service": destination,
+            "last_decision_age_s": (max(0.0, time.monotonic() - observed)
+                                    if isinstance(observed, (float, int)) else None),
+            "running": bool(raw.get("running", False)),
+            "error_code": raw.get("error_code"), "model_http_status": raw.get("model_http_status"),
+        }
+
+    @app.get("/api/agentic/status")
+    def get_agentic_status():
+        # Unlike owning status polls, this endpoint never renews a lease.
+        client_id()
+        return jsonify(public_agentic_status())
+
+    @app.post("/api/agentic/settings")
+    def update_agentic_settings():
+        require_operator()
+        payload = request.get_json(silent=True)
+        if (not isinstance(payload, dict) or set(payload) != {"enabled", "vision_enabled"}
+                or any(type(payload[k]) is not bool for k in ("enabled", "vision_enabled"))):
+            abort(400, "情境决策和云端视觉开关需要布尔值。")
+        if agentic_runtime is None:
+            abort(503, "当前控制引擎未提供情境决策接口。")
+        if payload["vision_enabled"] and (not payload["enabled"]
+                or not agent_service.public_settings().get("configured", False)):
+            abort(400, "请先配置模型服务并开启情境决策，再授权云端视觉。")
+        agentic_runtime.configure(**payload)
+        if hasattr(engine, "clear_agentic_behavior"):
+            engine.clear_agentic_behavior()
+        trace_event(LOGGER, "agentic_settings_changed", **payload)
+        return jsonify(public_agentic_status())
 
     @app.post("/api/gaze/calibrate")
     def calibrate_gaze():
@@ -450,9 +571,13 @@ def create_app(
         confirmation = payload.get("confirmation", "")
         if not isinstance(confirmation, str):
             abort(400, "注视标定确认字段无效。")
+        mode = payload.get("mode", "two_axis")
+        if not isinstance(mode, str) or mode not in {"two_axis", "horizontal"}:
+            abort(400, "注视标定模式必须是 two_axis 或 horizontal。")
         return jsonify(engine.request_gaze_calibration(
             client_id=operator, action=payload["action"], expected_epoch=epoch,
             confirmation=confirmation,
+            mode=mode,
         ))
 
     @app.get("/video_feed")
@@ -710,6 +835,12 @@ def create_app(
     def save_agent_settings():
         require_operator()
         payload = request.get_json(silent=True) or {}
+        # Settings may change model destination. Explicitly revoke image consent
+        # and invalidate in-flight scene decisions before changing that service.
+        if agentic_runtime is not None:
+            agentic_runtime.configure(enabled=bool(agentic_runtime.status()["enabled"]), vision_enabled=False)
+        if hasattr(engine, "clear_agentic_behavior"):
+            engine.clear_agentic_behavior()
         try:
             settings = agent_service.configure(
                 agent_name=str(payload.get("agent_name", "")),
@@ -757,6 +888,7 @@ def create_app(
         )
 
     @app.post("/api/agent/message")
+    @reserve_user_interaction
     def send_agent_message():
         operator = require_operator()
         payload = request.get_json(silent=True) or {}
@@ -802,6 +934,7 @@ def create_app(
         return agent_task_response(task)
 
     @app.post("/api/agent/interrupt")
+    @reserve_user_interaction
     def interrupt_agent_message():
         operator = require_operator()
         payload = request.get_json(silent=True)
@@ -810,6 +943,8 @@ def create_app(
         with agent_request_gate:
             accept_sequence(operator, payload, reserve=True)
             interruptions[operator] = preempt_interaction(operator)
+            if hasattr(agent_service, "reserve_voice_input"):
+                agent_service.reserve_voice_input()
         return jsonify(ok=True, message="已暂停旧交互，正在接收补充内容。")
 
     @app.get("/api/joints")
@@ -818,6 +953,7 @@ def create_app(
         return jsonify(engine.agent_joint_status(operator))
 
     @app.post("/api/joints/move")
+    @reserve_user_interaction
     def move_single_agent_joint():
         operator = require_operator()
         payload = request.get_json(silent=True)
@@ -840,6 +976,7 @@ def create_app(
             }}]}, client_id=operator))
 
     @app.post("/api/actions/<identifier>/execute")
+    @reserve_user_interaction
     def execute_saved_action(identifier):
         operator = require_operator()
         try:
@@ -1163,6 +1300,10 @@ def main(argv: list[str] | None = None) -> int:
         "the physical power switch is the real emergency stop."
     )
     engine.start()
+    runtime = app.extensions["so101_agentic_runtime"]
+    if runtime is not None:
+        runtime.start()
+    trace_event(LOGGER, "backend_ready", robot_enabled=args.enable_robot)
     if not args.no_browser:
         webbrowser.open(address)
 
@@ -1173,6 +1314,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         app.extensions["so101_simulation"].shutdown()
         app.extensions["so101_speech_synthesizer"].cancel_current()
+        if runtime is not None:
+            runtime.shutdown()
         app.extensions["so101_agent_service"].shutdown()
         engine.shutdown()
         server.server_close()

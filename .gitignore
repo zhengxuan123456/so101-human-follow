@@ -24,3 +24,6 @@ agent_memory.json.*
 .git-init-partial-backup/
 .codex-*
 
+
+build/
+dist/

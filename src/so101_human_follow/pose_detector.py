@@ -203,6 +203,27 @@ class _VerifiedHeadTracker:
         self._track_id: str | None = None
         self._verified_at: float | None = None
         self._verified_box: tuple[float, float, float, float] | None = None
+        self._track_confirmed = False
+        self._association_wait_reason: str | None = None
+
+    def _association_gap(self, now: float) -> float:
+        return now - self._last_at if self._last_at is not None else 0.0
+
+    def _pause_association(self, reason: str, now: float) -> None:
+        # Retain only the last accepted spatial association, never a rejected
+        # frame or its coordinates. Each recovery frame must be verified anew.
+        if self._association_wait_reason is None:
+            LOGGER.info("face track transition | reason=%s old_track=%s new_track=%s gap_s=%.3f",
+                        reason, self._track_id, self._track_id, self._association_gap(now))
+        self._association_wait_reason = reason
+        self._frames, self._first_at = 0, 0.0
+        self._verified_at, self._verified_box = None, None
+
+    def _discard_association(self, reason: str, now: float) -> None:
+        if self._track_confirmed:
+            LOGGER.info("face track transition | reason=%s old_track=%s new_track=%s gap_s=%.3f",
+                        reason, self._track_id, None, self._association_gap(now))
+        self.reset()
 
     @staticmethod
     def _blocked(candidate: _HeadObservation, state: str) -> _HeadObservation:
@@ -210,7 +231,20 @@ class _VerifiedHeadTracker:
 
     def update(self, frame: np.ndarray, candidate: _HeadObservation, now: float) -> _HeadObservation:
         if candidate.source != "face":
-            self.reset()
+            # A single missed detection must not discard a confirmed spatial
+            # track. Never expose its old coordinates, or extend its lifetime
+            # using an empty frame. Reacquisition still needs independent
+            # verification and three new, consecutive observations.
+            if (candidate.source != "ambiguous" and self._track_confirmed
+                    and self._last_at is not None and math.isfinite(now)
+                    and 0.0 < now - self._last_at <= _FACE_FRAME_MAX_GAP_S):
+                self._pause_association("face_missing", now)
+                # Fresh reliable pose points remain usable by the ordinary
+                # companion fallback, but never inherit an independent face ID.
+                if candidate.source == "pose":
+                    return replace(candidate, track_id=None)
+                return self._blocked(candidate, "confirming")
+            self._discard_association("ambiguous" if candidate.source == "ambiguous" else "face_gap_expired", now)
             return replace(candidate, state="ambiguous") if candidate.source == "ambiguous" else candidate
         if (candidate.center is None or candidate.box is None
                 or len(candidate.center) != 2 or len(candidate.box) != 4
@@ -218,13 +252,13 @@ class _VerifiedHeadTracker:
                 or not all(0.0 <= value <= 1.0 for value in candidate.center)
                 or not 0.0 <= candidate.box[0] < candidate.box[2] <= 1.0
                 or not 0.0 <= candidate.box[1] < candidate.box[3] <= 1.0):
-            self.reset()
+            self._discard_association("invalid_candidate", now)
             return self._blocked(candidate, "unverified")
         if self.verifier is None:
-            self.reset()
+            self._discard_association("verifier_unavailable", now)
             return self._blocked(candidate, "unavailable")
         if not math.isfinite(now) or (self._last_at is not None and now <= self._last_at):
-            self.reset()
+            self._discard_association("invalid_timestamp", now)
             return self._blocked(candidate, "unverified")
         continuous = bool(
             self._last is not None and self._last_at is not None
@@ -233,13 +267,20 @@ class _VerifiedHeadTracker:
             and _head_box_iou(candidate.box, self._last.box) > 0.1
         )
         if not continuous:
+            old_track = self._track_id if self._track_confirmed else None
+            gap = self._association_gap(now)
             self.reset()
             self._sequence += 1
             self._track_id = f"face-{self._sequence}"
             self._first_at = now
+            if old_track is not None:
+                LOGGER.info("face track transition | reason=%s old_track=%s new_track=%s gap_s=%.3f",
+                            "face_gap_expired" if gap > _FACE_FRAME_MAX_GAP_S else "spatial_jump",
+                            old_track, self._track_id, gap)
         verify_due = bool(
             self._verified_at is None or now - self._verified_at >= _FACE_VERIFY_INTERVAL_S
             or self._verified_box is None or _head_box_iou(candidate.box, self._verified_box) < 0.4
+            or self._association_wait_reason is not None
         )
         if verify_due:
             try:
@@ -248,17 +289,35 @@ class _VerifiedHeadTracker:
                 LOGGER.warning("Face verification failed; independent face tracking disabled: %s", exc)
                 self.verifier.close()
                 self.verifier = None
-                self.reset()
+                self._discard_association("verifier_failed", now)
                 return self._blocked(candidate, "unavailable")
             if not accepted:
-                self.reset()
+                if continuous and self._track_confirmed:
+                    # A single recheck miss is not proof that a different person
+                    # appeared. Keep a bounded internal association, with no
+                    # public target until fresh independent confirmation passes.
+                    self._pause_association("reverification_failed", now)
+                else:
+                    self.reset()
                 return self._blocked(candidate, "unverified")
             self._verified_at, self._verified_box = now, candidate.box
+        accepted_gap = self._association_gap(now)
         self._last, self._last_at = candidate, now
+        if self._frames == 0:
+            self._first_at = now
         self._frames += 1
         if self._frames < _FACE_CONFIRM_FRAMES or now - self._first_at + 1e-9 < _FACE_CONFIRM_SPAN_S:
             return _HeadObservation(confidence=candidate.confidence, source="face",
                                     track_id=self._track_id, state="confirming")
+        if not self._track_confirmed:
+            LOGGER.info("face track transition | reason=confirmed old_track=%s new_track=%s gap_s=%.3f",
+                        None, self._track_id, accepted_gap)
+        elif self._association_wait_reason is not None:
+            LOGGER.info("face track transition | reason=reconfirmed old_track=%s new_track=%s gap_s=%.3f",
+                        self._track_id, self._track_id, accepted_gap)
+        if self._association_wait_reason is not None:
+            self._association_wait_reason = None
+        self._track_confirmed = True
         return replace(candidate, track_id=self._track_id, verified=True, state="verified")
 
     def close(self) -> None:

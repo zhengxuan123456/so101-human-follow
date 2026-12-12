@@ -54,6 +54,7 @@ ALLOWED_AGENT_ACTIONS = frozenset(
         "wave_wrist",
         "nod",
         "perform_response_gesture",
+        "perform_social_skill",
         "return_to_neutral",
         "return_to_action_start",
         "return_to_plan_start",
@@ -85,6 +86,7 @@ class AgentKeyframe:
     duration_s: float | None = None
     joint_timing: Mapping[str, Mapping[str, float]] | None = None
     trajectory: FollowerTrajectory | None = None
+    speed_scale: float = 1.0
 
     def __post_init__(self) -> None:
         targets = _validated_updates(self.targets)
@@ -103,6 +105,9 @@ class AgentKeyframe:
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
                for value in (self.action_index, self.completed_cycles)):
             raise ValueError("Keyframe progress indexes must be non-negative integers.")
+        if (isinstance(self.speed_scale, bool) or not isinstance(self.speed_scale, (int, float))
+                or not math.isfinite(self.speed_scale) or not 0 < self.speed_scale <= 1.0):
+            raise ValueError("Keyframe speed scale must be in (0, 1].")
         object.__setattr__(self, "targets", MappingProxyType(targets))
         object.__setattr__(self, "active_joints", tuple(self.active_joints))
         if self.joint_timing is not None:
@@ -218,6 +223,36 @@ _RECENT_RESPONSE_GESTURES: deque[str] = deque(maxlen=2)
 _RESPONSE_GESTURE_LOCK = threading.Lock()
 
 
+@dataclass(frozen=True)
+class SocialSkillProfile:
+    """A named, deterministic choreography shared by dialogue and companionship.
+
+    Phase coordinates are body/yaw/pitch/roll fractions, not joint positions.
+    The compiler maps them around the measured entry pose and keeps the
+    shoulder/elbow pair coupled. Gripper state belongs to explicit hand actions.
+    """
+
+    phases: tuple[tuple[float, float, float, float], ...]
+    holds: tuple[float, ...]
+    duration_s: float = 0.75
+
+
+SOCIAL_SKILL_PROFILES = {
+    "greet": SocialSkillProfile(((0.55, 0.25, 0.25, 0.4), (0.90, 0.65, 0.60, 1.0),
+                                  (0.25, 0.15, 0.15, 0.2)), (0.08, 0.12, 0.04)),
+    "listen": SocialSkillProfile(((0.40, 0.20, 0.40, 0.25),), (0.75,), 1.0),
+    "curious": SocialSkillProfile(((0.45, 0.35, 0.20, 0.7), (0.75, 0.8, 0.65, 1.0),
+                                    (0.35, 0.40, 0.25, 0.55)), (0.35, 0.40, 0.12)),
+    "stretch": SocialSkillProfile(((0.65, 0.30, 0.25, 0.6), (1.0, 0.50, 0.4, 1.0)),
+                                  (0.12, 0.60), 1.25),
+    "happy": SocialSkillProfile(((0.95, 0.75, 0.65, 0.9), (0.25, 0.2, 0.15, 0.15),
+                                  (0.80, 0.50, 0.5, 0.75)), (0.04, 0.04, 0.12), 0.65),
+    "acknowledge": SocialSkillProfile(((0.45, 0.12, 1.0, 0.15), (0.12, 0.04, 0.15, 0.05)),
+                                        (0.12, 0.08), 0.65),
+    "rest": SocialSkillProfile(((0.15, 0.08, 0.20, 0.12),), (0.60,), 1.2),
+}
+
+
 def _parallel_group_times(schedule: Mapping[str, tuple[float, float]]) -> tuple[float, float]:
     duration = max(move for move, _ in schedule.values())
     hold = max(hold - (duration - move) for move, hold in schedule.values())
@@ -235,11 +270,13 @@ def agent_frame_schedule(
     for joint in frame.active_joints:
         travel = abs(frame.targets[joint] - start[joint]) / speed_limits[joint]
         # Three intervals give a nonzero move two intermediate position commands.
-        minimum_moves[joint] = max(3 * period_s, travel * COSINE_PEAK_SPEED_FACTOR) if travel else 0.0
+        minimum_moves[joint] = (max(3 * period_s, travel * COSINE_PEAK_SPEED_FACTOR)
+                                / frame.speed_scale) if travel else 0.0
     if frame.joint_timing is None:
-        return max(frame.duration_s or 0.0, max(minimum_moves.values(), default=0.0)), frame.hold_s, {}
+        return max((frame.duration_s or 0.0) / frame.speed_scale,
+                   max(minimum_moves.values(), default=0.0)), frame.hold_s, {}
     schedule = {
-        joint: (max(minimum_moves[joint], timing["duration_s"]), timing["hold_s"])
+        joint: (max(minimum_moves[joint], timing["duration_s"] / frame.speed_scale), timing["hold_s"])
         for joint, timing in frame.joint_timing.items()
     }
     duration, hold = _parallel_group_times(schedule)
@@ -502,6 +539,19 @@ def _validated_updates(values: Mapping[str, float]) -> dict[str, float]:
     return {joint: float(value) for joint, value in values.items()}
 
 
+def _excluded_agent_joints(joints: Sequence[str]) -> frozenset[str]:
+    if (isinstance(joints, (str, bytes)) or not isinstance(joints, (Sequence, set, frozenset))
+            or any(not isinstance(joint, str) or joint not in AGENT_JOINTS for joint in joints)):
+        raise ValueError("Excluded Agent joints must use known joint names.")
+    return frozenset(joints)
+
+
+def _excluded_motion_error(excluded: frozenset[str]) -> ValueError:
+    if "wrist_flex.pos" in excluded:
+        return ValueError("ID4 已停用，本次没有可执行的其他关节动作，请选择其他关节动作。")
+    return ValueError("本次请求的关节已停用，没有可执行的其他关节动作。")
+
+
 def _validate_agent_envelope(
     limits: Mapping[str, tuple[float, float]], fixed_positions: Mapping[str, float],
 ) -> None:
@@ -587,6 +637,7 @@ def parallel(
         label, targets, max(frame.hold_s for frame in frames) if hold_s is None else hold_s,
         tuple(joint for joint in ALL_JOINTS if joint in targets),
         duration_s=duration_s if duration_s is not None else max(durations, default=None),
+        speed_scale=min(frame.speed_scale for frame in frames),
     )
 
 
@@ -595,6 +646,7 @@ def sequence(
     limits: Mapping[str, tuple[float, float]],
     fixed_positions: Mapping[str, float] | None = None,
     return_to_start: bool = False, name: str = "custom joint sequence",
+    excluded_joints: Sequence[str] = (),
 ) -> AgentMotionPlan:
     """Compile local primitives into immutable full-position keyframes.
 
@@ -603,6 +655,8 @@ def sequence(
     """
     fixed = {} if fixed_positions is None else fixed_positions
     _validate_agent_envelope(limits, fixed)
+    excluded = _excluded_agent_joints(excluded_joints)
+    fixed = {joint: value for joint, value in fixed.items() if joint not in excluded}
     current = _validated_positions(current_positions, "Sequence start")
     original = dict(current)
     if not frames or len(frames) > MAX_SAVED_ACTION_FRAMES:
@@ -614,13 +668,18 @@ def sequence(
     for index, frame in enumerate(frames):
         if not isinstance(frame, AgentKeyframe):
             raise ValueError("sequence accepts joint primitives only.")
-        updates = {joint: frame.targets[joint] for joint in frame.active_joints}
+        updates = {joint: frame.targets[joint] for joint in frame.active_joints if joint not in excluded}
+        if excluded and not updates:
+            continue
         _restore_updates(updates, tuple(updates), limits)
         current = _clamped_target(current, updates, limits=limits, fixed_positions=fixed)
-        touched.update(frame.active_joints)
+        active = tuple(joint for joint in frame.active_joints if joint not in excluded)
+        touched.update(active)
+        timing = None if frame.joint_timing is None else {joint: frame.joint_timing[joint] for joint in active}
         expanded.append(AgentKeyframe(
-            frame.label, current, frame.hold_s, frame.active_joints,
-            index, frame.completed_cycles, frame.duration_s, frame.joint_timing,
+            frame.label, current, frame.hold_s, active,
+            index, frame.completed_cycles, frame.duration_s, timing,
+            speed_scale=frame.speed_scale,
         ))
     if return_to_start and touched:
         updates = _restore_updates(original, tuple(touched), limits)
@@ -628,9 +687,12 @@ def sequence(
         expanded.append(AgentKeyframe(
             "return sequence to measured start", current, 0.0,
             tuple(joint for joint in ALL_JOINTS if joint in touched), len(frames) - 1,
+            speed_scale=min(frame.speed_scale for frame in frames),
         ))
     if sum(frame.hold_s + (frame.duration_s or 0.0) for frame in expanded) > MAX_EXPLICIT_PLAN_SECONDS:
         raise ValueError(f"Explicit motion and hold times may total at most {MAX_EXPLICIT_PLAN_SECONDS:g} seconds.")
+    if excluded and not any(frame.active_joints for frame in expanded):
+        raise _excluded_motion_error(excluded)
     return AgentMotionPlan(name, tuple(expanded))
 
 
@@ -701,6 +763,7 @@ def _pet_pair(
     limits: Mapping[str, tuple[float, float]],
     *,
     travel_scale: float = 1.0,
+    available_joints: Sequence[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Make a bounded downward stroke and an exact measured return pose.
 
@@ -711,6 +774,8 @@ def _pet_pair(
     up: dict[str, float] = {}
     down: dict[str, float] = {}
     for joint in joints:
+        if available_joints is not None and joint not in available_joints:
+            continue
         low, high = limits[joint]
         travel = min(
             (float(high) - float(low)) * PET_TRAVEL_FRACTION * travel_scale,
@@ -761,6 +826,138 @@ def _response_template(
     return selected
 
 
+def _companion_response_phases(
+    original: Mapping[str, float], limits: Mapping[str, tuple[float, float]],
+    available: set[str], amplitude: float, category: str,
+) -> tuple[list[dict[str, float]], tuple[str, ...]]:
+    """Build visible local choreography around the measured entry pose.
+
+    The shoulder/elbow pair opposes nominal camera pitch, instead of amplifying
+    it as some conversational templates do. Pair travel is reduced together at
+    a working boundary. These normalized ratios are a local model, not a metric
+    distance guarantee or a substitute for the engine's calibrated pose guard.
+    """
+    if category not in RESPONSE_CATEGORIES:
+        raise ValueError(f"Response category must be one of {sorted(RESPONSE_CATEGORIES)}.")
+    strength = min(1.0, amplitude / 0.6)
+    shoulder, elbow = "shoulder_lift.pos", "elbow_flex.pos"
+    pitch, roll, gripper = "wrist_flex.pos", "wrist_roll.pos", "gripper.pos"
+
+    def bounds(joint: str) -> tuple[float, float]:
+        low, high = _inner_limits(joint, limits)
+        # Resting near an endpoint is valid. Permit inward travel without
+        # manufacturing a jump to the preferred inner margin.
+        return min(low, original[joint]), max(high, original[joint])
+
+    pair = {}
+    if {shoulder, elbow} <= available:
+        desired = {shoulder: 8.0 * strength, elbow: -8.0 * strength * 1.05 / 1.02}
+        options = []
+        for direction in (1.0, -1.0):
+            scale = 1.0
+            for joint, delta in desired.items():
+                low, high = bounds(joint)
+                room = high - original[joint] if delta * direction > 0 else original[joint] - low
+                scale = min(scale, max(0.0, room) / abs(delta))
+            options.append((scale, direction))
+        scale, direction = max(options, key=lambda option: option[0])
+        pair = {joint: delta * direction * scale for joint, delta in desired.items()}
+
+    body_factors = (0.55, 1.0, 0.35)
+    pitch_factors, roll_factors, grip_factors = (-0.3, 0.7, 0.1), (0.4, 1.0, 0.15), (0.2, 0.5, 0.1)
+    if category in {"happy", "encouraging"}:
+        body_factors = (1.0, 0.25, 0.8)
+        pitch_factors, roll_factors, grip_factors = (0.6, -0.3, 0.35), (1.0, -0.65, 0.4), (1.0, -0.5, 0.4)
+    elif category == "cute":
+        body_factors = (0.3, 0.85, 0.5)
+        pitch_factors, roll_factors, grip_factors = (0.2, 0.6, 0.1), (0.8, 0.3, 0.65), (0.3, 0.6, 0.2)
+
+    extras = {}
+    for joint, travel, factors in ((pitch, 2.0, pitch_factors), (roll, 4.0, roll_factors),
+                                    (gripper, 8.0, grip_factors)):
+        if joint not in available:
+            continue
+        low, high = bounds(joint)
+        # Prefer the side with more room; each phase still stays within the
+        # requested stroke and the original working limits.
+        direction = 1.0 if high - original[joint] >= original[joint] - low else -1.0
+        extras[joint] = tuple(max(low, min(high, original[joint] + direction * travel * strength * value))
+                              for value in factors)
+
+    phases = [
+        {**{joint: original[joint] + delta * factor for joint, delta in pair.items()},
+         **{joint: values[index] for joint, values in extras.items()}}
+        for index, factor in enumerate(body_factors)
+    ]
+    touched = tuple(joint for joint in ALL_JOINTS
+                    if any(joint in phase and abs(phase[joint] - original[joint]) > 1e-9 for phase in phases))
+    if not touched:
+        raise ValueError("No companion gesture has usable travel at the current measured pose.")
+    return [{joint: phase[joint] for joint in touched} for phase in phases], touched
+
+
+def _social_skill_phases(
+    original: Mapping[str, float], limits: Mapping[str, tuple[float, float]],
+    available: set[str], skill: str, intensity: str,
+) -> tuple[list[dict[str, float]], tuple[str, ...]]:
+    """Compile visible body expression within the unchanged working envelope.
+
+    No artificial central pose is introduced at a boundary. Each optional axis
+    uses its inward side; the coupled pair uses one common scale and direction.
+    Unavailable/out-of-range optional axes remain untouched, never clamped into
+    a fake entry or return pose. The engine still checks raw and actual geometry.
+    """
+    if not isinstance(skill, str) or skill not in SOCIAL_SKILL_PROFILES:
+        raise ValueError("Unknown social skill.")
+    if not isinstance(intensity, str) or intensity not in {"small", "normal"}:
+        raise ValueError("Social skill intensity must be small or normal.")
+    profile = SOCIAL_SKILL_PROFILES[skill]
+    strength = 0.55 if intensity == "small" else 1.0
+    usable = {joint for joint in available
+              if float(limits[joint][0]) <= original[joint] <= float(limits[joint][1])}
+
+    def bounds(joint):
+        low, high = _inner_limits(joint, limits)
+        return min(low, original[joint]), max(high, original[joint])
+
+    shoulder, elbow = "shoulder_lift.pos", "elbow_flex.pos"
+    deltas = {}
+    if {shoulder, elbow} <= usable:
+        pair = {shoulder: 12.0 * strength, elbow: -12.0 * strength * 1.05 / 1.02}
+        choices = []
+        for direction in (1.0, -1.0):
+            scale = 1.0
+            for joint, delta in pair.items():
+                low, high = bounds(joint)
+                room = high - original[joint] if delta * direction > 0 else original[joint] - low
+                scale = min(scale, max(0.0, room) / abs(delta))
+            choices.append((scale, direction))
+        scale, direction = max(choices, key=lambda value: value[0])
+        deltas.update({joint: delta * scale * direction for joint, delta in pair.items()})
+
+    for joint, maximum, preferred in (("shoulder_pan.pos", 6.0, 1.0),
+                                      ("wrist_flex.pos", 4.5, -1.0),
+                                      ("wrist_roll.pos", 9.0, 1.0)):
+        if joint not in usable:
+            continue
+        low, high = bounds(joint)
+        positive, negative = high - original[joint], original[joint] - low
+        direction = preferred if abs(positive - negative) < 1e-9 else (1.0 if positive > negative else -1.0)
+        room = positive if direction > 0 else negative
+        deltas[joint] = direction * min(maximum * strength, max(0.0, room))
+
+    phases = []
+    for body, yaw, pitch, roll in profile.phases:
+        factors = {shoulder: body, elbow: body, "shoulder_pan.pos": yaw,
+                   "wrist_flex.pos": pitch, "wrist_roll.pos": roll}
+        phases.append({joint: original[joint] + delta * factors[joint] for joint, delta in deltas.items()})
+    touched = tuple(joint for joint in ALL_JOINTS if joint in deltas and abs(deltas[joint]) > 1e-9
+                    and any(abs(phase[joint] - original[joint]) > 1e-9 for phase in phases))
+    if not touched:
+        raise ValueError("No social skill has usable travel at the current measured pose.")
+    return [{joint: phase[joint] for joint in touched} for phase in phases], touched
+
+
 def build_agent_motion_plan(
     actions: Sequence[Mapping[str, Any]],
     *,
@@ -771,6 +968,7 @@ def build_agent_motion_plan(
     gripper_open_is_high: bool,
     pet_restore_positions: Mapping[str, float] | None,
     recovery_joints: Sequence[str] | None = None,
+    excluded_joints: Sequence[str] = (),
 ) -> AgentMotionPlan:
     """Validate semantic actions and expand them into safe joint-space keyframes."""
 
@@ -779,7 +977,9 @@ def build_agent_motion_plan(
     if not 1 <= len(actions) <= MAX_LOCAL_AGENT_ACTIONS:
         raise ValueError(f"A local Agent plan must contain 1 to {MAX_LOCAL_AGENT_ACTIONS} actions.")
     _validate_agent_envelope(limits, fixed_positions)
-    available = set(limits) - set(fixed_positions)
+    excluded = _excluded_agent_joints(excluded_joints)
+    fixed_positions = {joint: value for joint, value in fixed_positions.items() if joint not in excluded}
+    available = set(limits) - set(fixed_positions) - excluded
 
     current = _validated_positions(current_positions, "Current positions")
     # ``home_positions`` is the robot pose captured at connection time.  It is
@@ -795,6 +995,10 @@ def build_agent_motion_plan(
     frames: list[AgentKeyframe] = []
     action_names: list[str] = []
     action_starts: list[dict[str, float]] = []
+    semantic_speed_scale = 1.0
+
+    def restore(positions: Mapping[str, float], joints: Sequence[str], working_limits) -> dict[str, float]:
+        return _restore_updates(positions, tuple(joint for joint in joints if joint not in excluded), working_limits)
 
     def add(
         label: str, updates: Mapping[str, float], hold_s: float = 0.08,
@@ -802,6 +1006,16 @@ def build_agent_motion_plan(
         joint_timing: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
         nonlocal current
+        if excluded:
+            updates = _validated_updates(updates)
+            if joint_timing is not None:
+                # Validate the original schedule before removing disabled axes.
+                AgentKeyframe(label, updates, hold_s, tuple(updates), action_index,
+                              completed_cycles, duration_s, joint_timing)
+                joint_timing = {joint: timing for joint, timing in joint_timing.items() if joint not in excluded}
+            updates = {joint: value for joint, value in updates.items() if joint not in excluded}
+            if not updates and label != "wait":
+                return
         current = _clamped_target(
             current,
             updates,
@@ -811,6 +1025,7 @@ def build_agent_motion_plan(
         active = tuple(joint for joint in ALL_JOINTS if joint in updates)
         frames.append(AgentKeyframe(
             label, current, hold_s, active, action_index, completed_cycles, duration_s, joint_timing,
+            speed_scale=semantic_speed_scale,
         ))
         if len(frames) > MAX_AGENT_KEYFRAMES:
             raise ValueError(f"A local Agent plan may contain at most {MAX_AGENT_KEYFRAMES} keyframes.")
@@ -847,6 +1062,14 @@ def build_agent_motion_plan(
             raise ValueError(f"arguments for {name} must be an object.")
         action_names.append(name)
         action_starts.append(current)
+        # Normal retains the existing configured ceiling. Fast never raises
+        # that ceiling; slow lengthens both explicit ramps and paced ramps.
+        semantic_speed_scale = 1.0
+        if name not in {"wait", "move_joints", "play_saved_action", "play_follower_trajectory", "return_to_plan_start"}:
+            speed = arguments.get("speed", "normal")
+            if not isinstance(speed, str) or speed not in {"slow", "normal", "fast"}:
+                raise ValueError("Agent speed must be slow, normal or fast.")
+            semantic_speed_scale = 0.5 if speed == "slow" else 1.0
 
         if name == "perform_greeting":
             closed = _gripper_goal(
@@ -867,7 +1090,7 @@ def build_agent_motion_plan(
                 add(f"greeting close {index + 1}/{count}", {**close_companions, "gripper.pos": closed}, 0.06)
                 add(f"greeting open {index + 1}/{count}", {**open_companions, "gripper.pos": opened}, 0.06,
                     completed_cycles=index + 1)
-            add("greeting restore", _restore_updates(original, (*close_companions, "gripper.pos"), limits), 0.08,
+            add("greeting restore", restore(original, (*close_companions, "gripper.pos"), limits), 0.08,
                 completed_cycles=count)
         elif name in {"open_gripper", "close_gripper"}:
             original = dict(current)
@@ -880,7 +1103,7 @@ def build_agent_motion_plan(
             })
             if companions:
                 add("gripper companions restore; retain requested gripper state",
-                    _restore_updates(original, tuple(companions), limits))
+                    restore(original, tuple(companions), limits))
         elif name in {"wave_wrist", "happy_wiggle"}:
             count = _count(arguments, default=3 if name == "wave_wrist" else 2)
             original = dict(current)
@@ -889,7 +1112,7 @@ def build_agent_motion_plan(
                 companion_joints = (*companion_joints, "shoulder_lift.pos")
             left_companions = offsets(original, {joint: 0.025 for joint in companion_joints})
             right_companions = offsets(original, {joint: -0.025 for joint in companion_joints})
-            return_targets = _restore_updates(original, (*left_companions, "wrist_roll.pos"), limits)
+            return_targets = restore(original, (*left_companions, "wrist_roll.pos"), limits)
             low, high = limits["wrist_roll.pos"]
             amplitude_scale = _number(arguments, "amplitude", 1.0, 0.25, 1.0)
             amplitude = min(WRIST_WAVE_MAX_AMPLITUDE, (high - low) * 0.18) * amplitude_scale
@@ -911,32 +1134,68 @@ def build_agent_motion_plan(
                 raise ValueError("Nod intensity must be small or normal.")
             original = dict(current)
             companions = offsets(original, {"shoulder_lift.pos": -0.025, "wrist_roll.pos": 0.04})
-            return_targets = _restore_updates(
+            return_targets = restore(
                 original, (*companions, "elbow_flex.pos", "wrist_flex.pos"), limits,
             )
             up, down = _pet_pair(
-                original, limits, travel_scale=0.55 if intensity == "small" else 1.0
+                original, limits, travel_scale=0.55 if intensity == "small" else 1.0,
+                available_joints=tuple(available),
             )
             for index in range(count):
                 add(f"nod down {index + 1}/{count}", {**companions, **down}, 0.08)
                 add(f"nod up {index + 1}/{count}", return_targets, 0.08,
                     completed_cycles=index + 1)
             add("nod restore measured start", return_targets, 0.10, completed_cycles=count)
+        elif name == "perform_social_skill":
+            if set(arguments) - {"skill", "intensity", "count", "speed"}:
+                raise ValueError("Unknown social skill argument.")
+            if arguments.get("speed", "slow") not in {"slow", "normal"}:
+                raise ValueError("Social skill speed must be slow or normal.")
+            semantic_speed_scale = 0.5 if arguments.get("speed", "slow") == "slow" else 1.0
+            skill, intensity = arguments.get("skill"), arguments.get("intensity", "normal")
+            count = _count(arguments, default=1)
+            original = dict(current)
+            phases, touched = _social_skill_phases(original, limits, available, skill, intensity)
+            profile = SOCIAL_SKILL_PROFILES[skill]
+            action_names[-1] = f"perform_social_skill:{skill}"
+            for cycle in range(count):
+                for index, updates in enumerate(phases):
+                    add(f"social {skill} {cycle + 1}/{count} phase {index + 1}/{len(phases)}",
+                        updates, profile.holds[index], duration_s=profile.duration_s)
+                add(f"social {skill} restore measured start {cycle + 1}/{count}",
+                    restore(original, touched, limits), 0.08,
+                    duration_s=0.9, completed_cycles=cycle + 1)
         elif name == "perform_response_gesture":
             category = arguments.get("category", "neutral")
             if not isinstance(category, str):
                 raise ValueError("Response category must be a string.")
+            amplitude = arguments.get("amplitude", 1.0)
+            if (isinstance(amplitude, bool) or not isinstance(amplitude, (int, float))
+                    or not math.isfinite(amplitude) or not 0.1 <= amplitude <= 1.0):
+                raise ValueError("Response amplitude must be between 0.1 and 1.0.")
             original = dict(current)
             gesture_available = {
                 joint for joint in available
                 if float(limits[joint][0]) <= original[joint] <= float(limits[joint][1])
             }
+            companion = arguments.get("_companion", False)
+            if type(companion) is not bool:
+                raise ValueError("Local companion choreography flag must be a boolean.")
+            if companion:
+                phases, touched = _companion_response_phases(original, limits, gesture_available, amplitude, category)
+                for index, updates in enumerate(phases):
+                    add(f"companion {category} phase {index + 1}/{len(phases)}", updates,
+                        0.06, duration_s=0.6)
+                add(f"companion {category} restore measured start", restore(original, touched, limits),
+                    0.0, duration_s=0.7)
+                action_names[-1] = f"perform_response_gesture:companion_{category}"
+                continue
             template = _response_template(category, original, limits, tuple(gesture_available))
             touched = tuple(
                 joint for joint in ALL_JOINTS if joint in gesture_available
                 if any(joint in phase for phase in template.phases)
             )
-            return_targets = _restore_updates(original, touched, limits)
+            return_targets = restore(original, touched, limits)
             orientations: dict[str, float] = {}
             for index, phase in enumerate(template.phases):
                 updates: dict[str, float] = {}
@@ -945,7 +1204,7 @@ def build_agent_motion_plan(
                         continue
                     low, high = limits[joint]
                     inner_low, inner_high = _inner_limits(joint, limits)
-                    offset = (float(high) - float(low)) * fraction
+                    offset = (float(high) - float(low)) * fraction * amplitude
                     start = original[joint]
                     if joint not in orientations:
                         proposed = max(inner_low, min(inner_high, start + offset))
@@ -969,15 +1228,17 @@ def build_agent_motion_plan(
             action_names[-1] = f"perform_response_gesture:{template.name}"
         elif name == "enter_pet_pose":
             original = dict(current)
-            return_targets, down = _pet_pair(original, limits)
+            return_targets, down = _pet_pair(original, limits, available_joints=tuple(available))
             companions = offsets(original, {"shoulder_lift.pos": -0.02, "wrist_roll.pos": 0.03})
-            return_targets.update(_restore_updates(original, tuple(companions), limits))
+            return_targets.update(restore(original, tuple(companions), limits))
             add("lower head directly and hold two seconds", {**companions, **down}, 2.0)
             add("pet restore measured start", return_targets, 0.10)
             clear_restore = True
         elif name == "leave_pet_pose":
             up = offsets(current, {"shoulder_lift.pos": 0.02})
             for joint, max_travel in HEAD_UP_MAX_TRAVEL.items():
+                if joint not in available:
+                    continue
                 low, high = map(float, limits[joint])
                 if not low <= current[joint] <= high:
                     raise ValueError(f"Head gesture starts outside the configured range: {joint}.")
@@ -985,19 +1246,19 @@ def build_agent_motion_plan(
             add("raise head a small step from measured pose", up, 0.15)
             clear_restore = True
         elif name == "return_to_action_start":
-            joints = tuple(available if recovery_joints is None else recovery_joints)
+            joints = tuple(available if recovery_joints is None else (joint for joint in recovery_joints if joint not in excluded))
             if not set(joints) <= available:
                 raise ValueError("Recovery may only move previously controlled joints.")
             add(
                 "return to previous measured action start",
-                _restore_updates(home, joints, limits),
+                restore(home, joints, limits),
                 0.15,
             )
             clear_restore = True
         elif name == "return_to_neutral":
             add(
                 "return to connection pose",
-                _restore_updates(home, tuple(joint for joint in ALL_JOINTS if joint in available), limits),
+                restore(home, tuple(joint for joint in ALL_JOINTS if joint in available), limits),
                 0.15,
             )
             clear_restore = True
@@ -1012,13 +1273,16 @@ def build_agent_motion_plan(
             joints = tuple(joint for joint in ALL_JOINTS if joint in touched)
             add(
                 "return to this plan's measured start",
-                _restore_updates(action_starts[start_index], joints, limits),
+                restore(action_starts[start_index], joints, limits),
                 0.0,
             )
         elif name == "wait":
             seconds = _number(arguments, "seconds", 1.0, 0.0, 10.0)
             add("wait", {}, seconds)
         elif name == "play_follower_trajectory":
+            if excluded:
+                labels = ", ".join(f"ID{index}" for index, joint in enumerate(ALL_JOINTS, 1) if joint in excluded)
+                raise ValueError(f"录制轨迹包含已停用关节 {labels}，无法在当前模式播放；请选择其他关节动作。")
             if set(arguments) - {"samples", "return_to_start", "calibration_fingerprint"}:
                 raise ValueError("Unknown follower-trajectory argument.")
             trajectory = follower_trajectory(arguments.get("samples"), limits)
@@ -1033,7 +1297,7 @@ def build_agent_motion_plan(
                 action_index=action_index, trajectory=trajectory,
             )
             if return_to_start:
-                add("return to recording entry pose", _restore_updates(entry, ALL_JOINTS, limits), 0.0)
+                add("return to recording entry pose", restore(entry, ALL_JOINTS, limits), 0.0)
         elif name == "play_saved_action":
             if set(arguments) - {"frames", "return_to_start"}:
                 raise ValueError("Unknown saved-action argument.")
@@ -1057,6 +1321,12 @@ def build_agent_motion_plan(
                     tuple(joint for joint in ALL_JOINTS if joint in updates), duration_s=duration,
                     joint_timing=saved_frame.get("joint_timing"),
                 ))
+            if excluded and not any(set(frame.active_joints) - excluded for frame in primitives):
+                if type(arguments.get("return_to_start", False)) is not bool:
+                    raise ValueError("return_to_start must be a boolean.")
+                # A compound request may still contain a usable later action.
+                # Reject disabled-only requests once the whole plan is known.
+                continue
             # Capture this action's entry pose, after earlier semantic actions.
             # A full-plan start or connection pose would undo an earlier open
             # gripper/pose command when a compound interaction reaches here.
@@ -1064,6 +1334,7 @@ def build_agent_motion_plan(
                 *primitives, current_positions=current, limits=limits,
                 fixed_positions=fixed_positions,
                 return_to_start=arguments.get("return_to_start", False),
+                excluded_joints=tuple(excluded),
             )
             for frame in compiled.keyframes:
                 add(frame.label, {joint: frame.targets[joint] for joint in frame.active_joints},
@@ -1074,7 +1345,7 @@ def build_agent_motion_plan(
             updates = _validated_updates(arguments.get("targets", {}))
             if not updates:
                 raise ValueError("move_joints requires at least one joint target.")
-            _restore_updates(updates, tuple(updates), limits)
+            restore(updates, tuple(updates), limits)
             hold_s = _number(arguments, "hold_s", 0.0, 0.0, 10.0)
             duration_s = None if arguments.get("duration_s") is None else _number(arguments, "duration_s", 0.1, 0.05, 10.0)
             return_to_start = arguments.get("return_to_start", False)
@@ -1084,9 +1355,11 @@ def build_agent_motion_plan(
             add("local joint targets", updates, hold_s, duration_s=duration_s,
                 joint_timing=arguments.get("joint_timing"))
             if return_to_start:
-                add("local joints restore measured start", _restore_updates(original, tuple(updates), limits), 0.0,
+                add("local joints restore measured start", restore(original, tuple(updates), limits), 0.0,
                     duration_s=duration_s)
 
+    if excluded and not any(frame.active_joints for frame in frames) and any(name != "wait" for name in action_names):
+        raise _excluded_motion_error(excluded)
     if not frames:
         raise ValueError("Agent plan did not produce any motion keyframes.")
     explicit_seconds = sum(

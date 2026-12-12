@@ -7,6 +7,8 @@
   const SPEECH_RATE_KEY = "so101-agent-speech-rate";
   const PREFERENCES_KEY = "so101-agent-preferences";
   const AGENT_POLL_MS = 1000;
+  const AGENTIC_POLL_MS = 2000;
+  const AGENTIC_READ_TIMEOUT_MS = 5000;
   const DEFAULT_VOICE = "taiwan_female";
   const MOTION_BUSY_HINT = "可直接输入或说话插话；新内容会结合未完成动作重新安排。";
   const NEURAL_VOICES = new Set(["taiwan_female", "puppy_male"]);
@@ -53,6 +55,12 @@
     replaySpeechButton: byId("replaySpeechButton"),
     speechPlaybackMessage: byId("speechPlaybackMessage"),
     settingsMessage: byId("agentSettingsMessage"),
+    agenticEnabled: byId("agenticEnabled"),
+    agenticVisionEnabled: byId("agenticVisionEnabled"),
+    agenticVisionDestination: byId("agenticVisionDestination"),
+    agenticSettingsStatus: byId("agenticSettingsStatus"),
+    saveAgenticSettingsButton: byId("saveAgenticSettingsButton"),
+    companionAgenticStatus: byId("companionAgenticStatus"),
     agentDisplayName: byId("agentDisplayName"),
     agentStatusBadge: byId("agentStatusBadge"),
     agentSetupNotice: byId("agentSetupNotice"),
@@ -65,6 +73,7 @@
     voiceToggleButton: byId("voiceToggleButton"),
     cancelAgentButton: byId("cancelAgentButton"),
     voiceStateText: byId("voiceStateText"),
+    motionFeedback: byId("agentMotionFeedback"),
   };
 
   let settingsConfigured = false;
@@ -104,6 +113,14 @@
   let activeAudioUrl = null;
   let playbackClockCleanup = null;
   let replaySpeech = null;
+  let agenticState = null;
+  let agenticReadPending = null;
+  let agenticSettingsBusy = false;
+  let agenticSettingsDirty = false;
+  let agenticSettingsMessage = "";
+  let agenticReadError = "";
+  let agenticRevision = 0;
+  let agenticSavedBaseUrl = "";
 
   function byId(id) {
     return document.getElementById(id);
@@ -367,11 +384,16 @@
     updateAgentName(settings.agent_name || settings.name || saved.agent_name || agentName);
     elements.agentNameInput.value = settings.agent_name || settings.name || saved.agent_name || agentName;
     elements.baseUrlInput.value = settings.base_url || settings.api_base || saved.base_url || "";
+    // Only a confirmed backend setting is the image destination. Unsaved form
+    // edits and browser preferences must not silently change camera consent.
+    agenticSavedBaseUrl = settings.base_url || settings.api_base || "";
+    agenticRevision += 1;
     elements.modelInput.value = settings.model || saved.model || "";
     elements.apiKeyInput.value = "";
     voicePreference = storedPreference(VOICE_KEY) || settings.voice || saved.voice || DEFAULT_VOICE;
     setSpeechLanguage(storedPreference(LANGUAGE_KEY) || settings.language || saved.language, false);
     elements.agentSetupNotice.hidden = configured;
+    renderAgenticStatus();
     if (!agentBusy && !speaking && !voiceEnabled) setAgentState("idle");
   }
 
@@ -441,6 +463,7 @@
       elements.apiKeyInput.value = "";
       setSettingsMessage("设置已保存：名字、API 地址、模型和音色下次自动填入；API Key 只保存在本次后端内存中。", "success");
       setAgentState("idle");
+      void loadAgenticStatus();
       window.setTimeout(() => elements.settingsDialog.close(), 650);
     } catch (error) {
       setSettingsMessage(error.message, "error");
@@ -479,6 +502,180 @@
   function openSettings() {
     setSettingsMessage("");
     if (!elements.settingsDialog.open) elements.settingsDialog.showModal();
+    agenticSettingsMessage = "";
+    agenticSettingsDirty = false;
+    // Start from disabled consent while fetching current in-memory settings.
+    // Never restore image-sharing permission from localStorage.
+    if (elements.agenticVisionEnabled) elements.agenticVisionEnabled.checked = false;
+    agenticState = null;
+    renderAgenticStatus();
+    void loadAgenticStatus({ syncControls: true });
+  }
+
+  function agenticDestination() {
+    if (!agenticSavedBaseUrl) return "尚未保存模型服务地址";
+    try {
+      const url = new URL(agenticSavedBaseUrl);
+      if (!/^https?:$/.test(url.protocol)) return "模型服务地址不可用";
+      return `${url.origin}${url.pathname}`;
+    } catch (_error) {
+      return "模型服务地址不可用";
+    }
+  }
+
+  function agenticSummary(state) {
+    if (!state) return "情境决策状态待更新。";
+    const backend = state.backend === "langgraph" ? "LangGraph" : "本地行为";
+    if (!state.enabled) return "情境决策已关闭，保留原有本地控制。";
+    const behaviors = {
+      attend: "关注你", greet: "打招呼", listen: "倾听", curious: "好奇观察",
+      stretch: "舒展", happy: "开心回应", rest: "休息", search: "寻找目标",
+    };
+    const activity = behaviors[state.behavior] || "等待可靠场景";
+    const mode = !state.model_configured ? "未配置模型，使用本地行为" :
+      state.vision_enabled ? "画面授权已开启" : "画面授权关闭";
+    const phase = {
+      thinking: "正在判断场景", deciding: "正在判断场景", waiting: "等待场景",
+      paused: "等待当前交互结束", disabled: "已关闭", error: "已回退本地行为",
+    }[state.state];
+    const diagnostic = state.error_code ? "；模型暂不可用，查看后台日志" : "";
+    return `${backend} · ${phase || activity}；${mode}${diagnostic}。`;
+  }
+
+  function renderAgenticStatus() {
+    if (!elements.agenticEnabled || !elements.agenticVisionEnabled) return;
+    const writable = window.so101FollowerControl?.state?.operator === true;
+    const ready = Boolean(agenticState) && !agenticReadError;
+    elements.agenticEnabled.disabled = agenticSettingsBusy || !ready || !writable;
+    elements.agenticVisionEnabled.disabled = agenticSettingsBusy || !ready || !writable ||
+      !elements.agenticEnabled.checked || !agenticState?.model_configured;
+    if (elements.saveAgenticSettingsButton) {
+      elements.saveAgenticSettingsButton.disabled = agenticSettingsBusy || !ready || !writable;
+      elements.saveAgenticSettingsButton.textContent = agenticSettingsBusy ? "正在应用…" : "应用情境决策设置";
+    }
+    if (elements.agenticVisionDestination) {
+      elements.agenticVisionDestination.textContent = `当前已保存的模型服务：${agenticDestination()}`;
+    }
+    const status = agenticReadError ? `无法读取情境决策状态：${agenticReadError}` :
+      !writable ? "当前页面为只读。请关闭其他控制台页面，仅保留本页后再应用设置。" :
+      // The consent-off success message must not hide the prerequisite that
+      // disables this checkbox. A remembered URL/model does not restore a Key.
+      ready && elements.agenticEnabled.checked && !agenticState.model_configured ?
+        "云端视觉暂不可选：当前后端未保存 API Key。请在上方填写 API Key，点击弹窗底部“保存设置”，再勾选画面授权。" :
+      agenticSettingsMessage || (agenticSettingsDirty ? "设置尚未应用；画面授权仅在点击应用后生效。" : agenticSummary(agenticState));
+    if (elements.agenticSettingsStatus) {
+      elements.agenticSettingsStatus.textContent = status;
+      elements.agenticSettingsStatus.classList.toggle("is-error", Boolean(agenticReadError));
+    }
+    if (elements.companionAgenticStatus) {
+      elements.companionAgenticStatus.textContent = agenticReadError ? "情境决策状态读取中断，当前行为请以后台状态为准。" : agenticSummary(agenticState);
+      elements.companionAgenticStatus.classList.toggle("is-error", Boolean(agenticReadError || agenticState?.error_code));
+    }
+  }
+
+  function applyAgenticStatus(payload, { syncControls = false } = {}) {
+    if (!payload || typeof payload.enabled !== "boolean" || typeof payload.vision_enabled !== "boolean") {
+      throw new Error("后台返回的情境决策状态不完整");
+    }
+    agenticState = payload;
+    const service = typeof payload.model_service === "string" ? payload.model_service : payload.model_service?.base_url;
+    if (typeof service === "string") agenticSavedBaseUrl = service;
+    agenticReadError = "";
+    if (syncControls || !agenticSettingsDirty) {
+      if (elements.agenticEnabled) elements.agenticEnabled.checked = payload.enabled;
+      if (elements.agenticVisionEnabled) elements.agenticVisionEnabled.checked = payload.vision_enabled;
+    }
+    renderAgenticStatus();
+  }
+
+  async function loadAgenticStatus({ syncControls = false } = {}) {
+    if (!elements.agenticEnabled || !elements.agenticVisionEnabled) return;
+    if (agenticReadPending) return agenticReadPending;
+    const revision = agenticRevision;
+    const abort = new AbortController();
+    let deadline;
+    const timeout = new Promise((_, reject) => {
+      deadline = window.setTimeout(() => {
+        abort.abort();
+        reject(new Error("读取超时，稍后自动重试"));
+      }, AGENTIC_READ_TIMEOUT_MS);
+    });
+    const pending = (async () => {
+      try {
+        const result = await Promise.race([api("/api/agentic/status", { signal: abort.signal }), timeout]);
+        if (revision === agenticRevision && !agenticSettingsBusy) applyAgenticStatus(result, { syncControls });
+        return result;
+      } catch (error) {
+        if (revision === agenticRevision && !agenticSettingsBusy) {
+          agenticReadError = "情境决策服务暂不可用，请查看后台日志或重试";
+          renderAgenticStatus();
+        }
+      } finally {
+        window.clearTimeout(deadline);
+      }
+    })();
+    agenticReadPending = pending;
+    try { return await pending; }
+    finally { if (agenticReadPending === pending) agenticReadPending = null; }
+  }
+
+  async function saveAgenticSettings() {
+    if (agenticSettingsBusy || !agenticState || agenticReadError ||
+        window.so101FollowerControl?.state?.operator !== true) return;
+    const payload = {
+      enabled: elements.agenticEnabled.checked,
+      vision_enabled: elements.agenticEnabled.checked && elements.agenticVisionEnabled.checked,
+    };
+    if (payload.vision_enabled && !agenticState.model_configured) {
+      agenticSettingsMessage = "请先保存有效的模型配置，再授权发送相机画面。";
+      renderAgenticStatus();
+      return;
+    }
+    agenticRevision += 1;
+    agenticSettingsBusy = true;
+    agenticSettingsMessage = "";
+    renderAgenticStatus();
+    try {
+      // Only this explicit action changes scene/image consent. Saving the API
+      // model, voice or theme never posts this endpoint or restores permission.
+      const result = await api("/api/agentic/settings", { method: "POST", body: JSON.stringify(payload) });
+      applyAgenticStatus(result, { syncControls: true });
+      agenticSettingsDirty = false;
+      agenticSettingsMessage = payload.vision_enabled ?
+        `已应用；画面将发送至 ${agenticDestination()}。` : "已应用；相机画面发送已关闭。";
+    } catch (_error) {
+      agenticSettingsMessage = "情境决策设置未能确认生效，请重新读取状态后再试。";
+      agenticReadError = "无法确认设置结果";
+      agenticSettingsDirty = false;
+      // Revoke the displayed draft until a trusted GET reports actual state.
+      elements.agenticVisionEnabled.checked = false;
+    } finally {
+      agenticSettingsBusy = false;
+      renderAgenticStatus();
+      void loadAgenticStatus();
+    }
+  }
+
+  function agenticSettingsChanged() {
+    if (!agenticState || agenticSettingsBusy || window.so101FollowerControl?.state?.operator !== true) return;
+    agenticSettingsDirty = true;
+    agenticSettingsMessage = "";
+    if (!elements.agenticEnabled.checked) elements.agenticVisionEnabled.checked = false;
+    renderAgenticStatus();
+  }
+
+  function pollAgenticStatus() {
+    // Scene diagnostics are passive reads. They never claim another page's
+    // control lease, start the camera, or start robot motion.
+    renderAgenticStatus();
+    if (document.visibilityState === "hidden" ||
+        !(elements.settingsDialog?.open || elements.companionWorkspaceDialog?.open)) return;
+    return loadAgenticStatus();
+  }
+
+  function startAgenticPolling() {
+    if (!elements.agenticEnabled || !elements.agenticVisionEnabled) return;
+    window.setInterval(pollAgenticStatus, AGENTIC_POLL_MS);
   }
 
   function isLocalStopCommand(text) {
@@ -550,6 +747,10 @@
       cute: "撒娇回应并回位",
       encouraging: "鼓励回应并回位",
     };
+    const socialLabels = {
+      greet: "全身打招呼", listen: "倾听姿势", curious: "好奇探看", stretch: "舒展身体",
+      happy: "开心回应", acknowledge: "点头回应", rest: "放松姿态",
+    };
     const gestureLabels = {
       nod: "点头",
       shake_head: "摇头",
@@ -565,6 +766,11 @@
       }
       if (name === "perform_response_gesture") {
         return responseLabels[item.arguments?.category] || "通用回应并回位";
+      }
+      if (name === "perform_social_skill") {
+        const skill = socialLabels[item.arguments?.skill] || "协调身体互动";
+        const count = Number(item.arguments?.count ?? 1);
+        return `${skill}${Number.isInteger(count) && count >= 1 && count <= 3 ? ` ${count}次` : ""}并回位`;
       }
       if (name === "perform_custom_action") return "已保存的自定义动作";
       if (name === "perform_gesture") {
@@ -609,7 +815,46 @@
     return text;
   }
 
+  function motionFeedbackSummary(motion) {
+    if (!motion) return "";
+    const feedback = motion.execution_feedback;
+    const names = {
+      greet: "全身打招呼", listen: "倾听姿势", curious: "好奇探看", stretch: "舒展身体",
+      happy: "开心回应", acknowledge: "点头回应", rest: "放松姿态",
+    };
+    const skills = [...String(motion.name || "").matchAll(/perform_social_skill:([a-z_]+)/g)]
+      .map(match => names[match[1]]).filter(Boolean);
+    if (!skills.length && (!feedback || feedback.state === "idle")) return "";
+    const stateLabels = {
+      idle: "本轮尚未发送身体目标", commanded: "已发送目标，等待实测响应",
+      moving: "编码器已确认关节响应", holding: "正在保持姿态",
+      stalled: "关节未跟上目标，已停止该身体技能；请检查实测反馈和日志",
+    };
+    const joints = {
+      "shoulder_pan.pos": "底座 ID1", "shoulder_lift.pos": "肩部 ID2", "elbow_flex.pos": "肘部 ID3",
+      "wrist_flex.pos": "俯仰 ID4", "wrist_roll.pos": "末端 ID5", "gripper.pos": "夹爪 ID6",
+    };
+    let message = `${skills.length ? skills.join(" → ") : "身体技能"}：${stateLabels[feedback?.state] || "等待实测反馈"}。`;
+    const details = Object.entries(feedback?.per_joint || {}).flatMap(([joint, value]) =>
+      joints[joint] && Number.isFinite(value?.target) && Number.isFinite(value?.measured)
+        ? [`${joints[joint]}：目标 ${value.target.toFixed(2)}，实测 ${value.measured.toFixed(2)}`] : []);
+    if (details.length) message += ` ${details.join("；")}。`;
+    const excursion = Object.entries(motion.measured_excursion || {}).flatMap(([joint, value]) =>
+      joints[joint] && Number.isFinite(value) && value > 0 ? [`${joints[joint]} ${value.toFixed(2)}`] : []);
+    if (excursion.length) message += ` 本轮最大实测位移（归一化单位）：${excursion.join("、")}。`;
+    return message;
+  }
+
+  function renderMotionFeedback() {
+    if (!elements.motionFeedback) return;
+    const message = motionFeedbackSummary(remoteMotion);
+    elements.motionFeedback.textContent = message;
+    elements.motionFeedback.hidden = !message;
+    elements.motionFeedback.classList.toggle("is-error", remoteMotion?.execution_feedback?.state === "stalled");
+  }
+
   function renderMotionStatus() {
+    renderMotionFeedback();
     if (!remoteMotion) return false;
     const state = String(remoteMotion.state || "").toUpperCase();
     if (remoteMotion.active) {
@@ -1504,6 +1749,7 @@
       if (elements.agentChatDialog.open) elements.agentChatDialog.close();
       elements.companionAgentSlot.append(elements.agentPanel);
       elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+      void pollAgenticStatus();
     });
     elements.pinkThemeButton.addEventListener("click", () => setTheme("pink"));
     elements.whiteThemeButton.addEventListener("click", () => setTheme("white"));
@@ -1520,6 +1766,10 @@
       elements.toggleApiKeyButton.textContent = visible ? "显示" : "隐藏";
     });
     elements.settingsForm.addEventListener("submit", saveSettings);
+    elements.agenticEnabled?.addEventListener("change", agenticSettingsChanged);
+    elements.agenticVisionEnabled?.addEventListener("change", agenticSettingsChanged);
+    elements.saveAgenticSettingsButton?.addEventListener("click", () => void saveAgenticSettings());
+    window.addEventListener("so101:follower-state", renderAgenticStatus);
     elements.testConnectionButton.addEventListener("click", testConnection);
     elements.previewVoiceButton.addEventListener("click", () => void previewVoice());
     elements.replaySpeechButton.addEventListener("click", () => {
@@ -1599,6 +1849,7 @@
     void loadHistory();
     void pollAgentStatus();
     statusTimer = window.setInterval(pollAgentStatus, AGENT_POLL_MS);
+    startAgenticPolling();
   }
 
   init();

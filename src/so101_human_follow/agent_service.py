@@ -10,6 +10,7 @@ import time
 import uuid
 import copy
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -18,18 +19,22 @@ from .agent_client import AgentClientSettings, OpenAICompatibleClient, validate_
 from .agent_memory import AgentMemory
 from .agent_schema import (
     InteractionPlan,
+    AgentAction,
     build_fixed_intent_plan,
     build_system_prompt,
     plan_to_dict,
     parse_interaction_plan,
 )
 from .speech_normalizer import SpeechNormalization, normalize_language, normalize_speech
+from .robot_trace import trace_event
+from .interaction_graph import UnifiedDecisionGraph
 
 
 PlanCallback = Callable[[InteractionPlan, Any], Any]
 StopCallback = Callable[[str], Any]
 
 TERMINAL_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+WAITING_TASK_TIMEOUTS = {"READY": 45.0, "WAITING_CONFIRMATION": 120.0}
 LOGGER = logging.getLogger("so101_human_follow.agent")
 
 
@@ -124,6 +129,9 @@ class AgentService:
         self._dispatch_gate = threading.RLock()
         self._generation = 0
         self._tasks: OrderedDict[str, AgentTask] = OrderedDict()
+        self._interaction_pending = threading.Event()
+        self._interaction_intakes = 0
+        self._voice_input_until = 0.0
         self._settings: AgentSettings | None = None
         self._thread: threading.Thread | None = None
         self._threads: list[threading.Thread] = []
@@ -139,7 +147,124 @@ class AgentService:
         self._memory_thread: threading.Thread | None = None
         self._memory_writer: threading.Thread | None = None
         self._memory_client: OpenAICompatibleClient | None = None
+        self._robot_context_provider: Callable[[], dict] | None = None
+        self._decision_scene_provider: Callable[[], dict] | None = None
+        self._agentic_client: OpenAICompatibleClient | None = None
+        self._visual_clients: set[OpenAICompatibleClient] = set()
+        self._visual_generation = 0
+        # 文字、语音和自主陪伴共享同一编译决策图；运动派发仍在图外。
+        self._decision_graph = UnifiedDecisionGraph()
         self._load_preferences()
+
+    @property
+    def decision_graph(self) -> UnifiedDecisionGraph:
+        return self._decision_graph
+
+    def set_robot_context_provider(self, provider: Callable[[], dict] | None) -> None:
+        """Provider is invoked outside service locks; camera authorization stays in runtime."""
+        with self._lock:
+            self._robot_context_provider = provider
+
+    def set_decision_scene_provider(self, provider: Callable[[], dict] | None) -> None:
+        """A cached image-free scene shared with local language planning."""
+        with self._lock:
+            self._decision_scene_provider = provider
+
+    def agentic_model_available(self) -> bool:
+        with self._lock:
+            return bool(self._settings and self._settings.api_key and not self._shutdown.is_set())
+
+    def cancel_agentic_model(self) -> None:
+        with self._lock:
+            client = self._agentic_client
+        if client is not None:
+            client.cancel()
+
+    def cancel_visual_requests(self) -> None:
+        with self._lock:
+            self._visual_generation += 1
+            clients = list(self._visual_clients)
+        for client in clients:
+            client.cancel()
+        self.cancel_agentic_model()
+
+    def agentic_model_decision(self, scene: dict, *, frame_jpeg: bytes | None = None) -> dict | None:
+        """独立、短超时的背景模型请求，不占用文字任务队列或直接执行动作。"""
+        with self._lock:
+            settings = self._settings
+            if settings is None or not settings.api_key or self._shutdown.is_set() or self.interaction_pending():
+                return None
+            generation = self._generation
+            client = OpenAICompatibleClient(AgentClientSettings(
+                settings.base_url, settings.model, settings.api_key, timeout_seconds=8.0))
+            self._agentic_client = client
+            provider = self._robot_context_provider
+        try:
+            # 先登记可取消客户端，再重查授权：关闭视觉与新请求交错也不会漏取消。
+            if frame_jpeg is not None and provider is not None:
+                current = provider()
+                if not isinstance(current, dict) or current.get("frame_jpeg") is None:
+                    return None
+            result = client.request_behavior(scene, frame_jpeg=frame_jpeg)
+            with self._lock:
+                if (generation != self._generation or settings is not self._settings
+                        or self._shutdown.is_set() or self.interaction_pending()):
+                    return None
+            return result
+        finally:
+            with self._lock:
+                if self._agentic_client is client:
+                    self._agentic_client = None
+
+    def expire_waiting_tasks(self, now: float | None = None) -> int:
+        """READY/确认等待必须自行到期，浏览器消失不能永久占住陪伴优先权。"""
+        now = time.time() if now is None else now
+        expired = []
+        with self._lock:
+            for task in self._tasks.values():
+                timeout = WAITING_TASK_TIMEOUTS.get(task.state)
+                if timeout is not None and now - task.updated_at > timeout:
+                    expired.append((task.task_id, task.state))
+                    task.state, task.cancelled = "CANCELLED", True
+                    task.error = "等待交互确认超时，请重新发送指令。"
+                    task.updated_at = now
+            if expired:
+                self._refresh_interaction_pending_locked()
+        for task_id, previous in expired:
+            trace_event(LOGGER, "agent.wait_expired", task_id=task_id, previous=previous,
+                        cause="waiting_timeout", generation=self._generation)
+        return len(expired)
+
+    def interaction_pending(self) -> bool:
+        """A cached, lock-free guard for the serial owner; never copies history."""
+        return self._interaction_pending.is_set() or time.monotonic() < self._voice_input_until
+
+    def _refresh_interaction_pending_locked(self) -> None:
+        busy = self._interaction_intakes or any(task.state not in TERMINAL_STATES for task in self._tasks.values())
+        if busy:
+            self._interaction_pending.set()
+        else:
+            self._interaction_pending.clear()
+
+    @contextmanager
+    def reserve_interaction(self):
+        """Bridge HTTP intake to task lifetime without releasing a running task."""
+        with self._lock:
+            self._interaction_intakes += 1
+            self._refresh_interaction_pending_locked()
+        self.cancel_agentic_model()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._interaction_intakes -= 1
+                self._refresh_interaction_pending_locked()
+
+    def reserve_voice_input(self) -> None:
+        # ASR can post /interrupt before it has text. This short reservation is
+        # replaced by a real task; a missing transcript cannot hold forever.
+        self._voice_input_until = time.monotonic() + 15.0
+        self.cancel_agentic_model()
 
     def _load_preferences(self) -> None:
         path = self._preferences_path
@@ -254,6 +379,7 @@ class AgentService:
     def shutdown(self, timeout_seconds: float = 5.0) -> None:
         self.cancel_all("Agent service shutdown")
         self._shutdown.set()
+        self.cancel_visual_requests()
         self._memory_wakeup.set()
         with self._lock:
             memory_client = self._memory_client
@@ -302,6 +428,7 @@ class AgentService:
             self._save_preferences(settings)
             self._settings = settings
             memory_client = self._memory_client
+        self.cancel_visual_requests()
         if memory_client is not None:
             memory_client.cancel()
         self.start()
@@ -374,6 +501,7 @@ class AgentService:
                 current.agent_name, current.base_url, current.model, "", current.voice, current.language,
             )
             memory_client = self._memory_client
+        self.cancel_visual_requests()
         if memory_client is not None:
             memory_client.cancel()
 
@@ -439,6 +567,9 @@ class AgentService:
                     else:
                         self._queue.task_done()
         task = self._new_task(normalized, context=context, language=language)
+        self.cancel_agentic_model()
+        trace_event(LOGGER, "agent.task_received", task_id=task.task_id, generation=task.generation,
+                    source_length=len(normalized.original_text), stop=normalized.emergency_stop)
         LOGGER.info(
             "agent utterance accepted | task=%s source_length=%d normalized_length=%d corrections=%s emergency=%s",
             task.task_id,
@@ -461,6 +592,7 @@ class AgentService:
                 with self._lock:
                     stored = self._tasks[task.task_id]
                     stored.state = "COMPLETED"
+                    self._refresh_interaction_pending_locked()
                     stored.reply = "Okay, I've stopped." if language == "en" else "好的，已经停止。"
                     stored.result = result
                     stored.plan_source = "local_stop"
@@ -476,6 +608,7 @@ class AgentService:
         return self.get_task(task.task_id)
 
     def confirm(self, task_id: str) -> dict[str, Any]:
+        self.expire_waiting_tasks()
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -519,6 +652,7 @@ class AgentService:
                 if time.time() - task.updated_at > 45.0:
                     task.cancelled = True
                     task.state = "CANCELLED"
+                    self._refresh_interaction_pending_locked()
                     task.error = "语音准备等待超时，请重新发送指令。"
                     raise RuntimeError(task.error)
                 task.context["speech_duration_s"] = speech_duration_s
@@ -545,6 +679,7 @@ class AgentService:
                     return task.public()
                 task.cancelled = True
                 task.state = "CANCELLED"
+                self._refresh_interaction_pending_locked()
                 task.error = "Agent task cancelled."
                 task.updated_at = time.time()
                 cancel_request = self._request_cancellations.get(task_id)
@@ -588,8 +723,11 @@ class AgentService:
                     excluded = self._tasks.get(exclude_task_id)
                     if excluded is not None:
                         excluded.generation = self._generation
+                self._voice_input_until = 0.0
+                self._refresh_interaction_pending_locked()
         for cancel_request in cancel_requests:
             cancel_request()
+        self.cancel_agentic_model()
         if cancelled_ids:
             LOGGER.warning(
                 "agent tasks invalidated | reason=%s tasks=%s generation=%d",
@@ -658,6 +796,7 @@ class AgentService:
             return copy.deepcopy(value) if isinstance(value, dict) else None
 
     def get_task(self, task_id: str) -> dict[str, Any]:
+        self.expire_waiting_tasks()
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -665,6 +804,7 @@ class AgentService:
             return task.public()
 
     def history(self) -> list[dict[str, Any]]:
+        self.expire_waiting_tasks()
         with self._lock:
             return [task.public() for task in reversed(self._tasks.values())]
 
@@ -681,6 +821,8 @@ class AgentService:
                 emergency_stop=normalized.emergency_stop,
             )
             self._tasks[task.task_id] = task
+            self._voice_input_until = 0.0
+            self._refresh_interaction_pending_locked()
             while len(self._tasks) > self._history_limit:
                 removable = next(
                     (key for key, value in self._tasks.items() if value.state in TERMINAL_STATES),
@@ -776,6 +918,7 @@ class AgentService:
 
     def _run(self) -> None:
         while not self._shutdown.is_set():
+            self.expire_waiting_tasks()
             try:
                 task_id = self._queue.get(timeout=0.25)
             except queue.Empty:
@@ -802,20 +945,94 @@ class AgentService:
             agent_name = self._settings.agent_name if self._settings else ""
             interruption = task.context.get("interruption") if isinstance(task.context, dict) else None
             available_actions = task.context.get("available_actions") if isinstance(task.context, dict) else None
+            scene_provider = self._decision_scene_provider
         try:
             pending_context = bool(interruption and (
                 interruption.get("pending_actions") or interruption.get("previous_turn_pending")
             ))
-            plan = build_fixed_intent_plan(
-                normalized_text, language=language, agent_name=agent_name,
+            scene = {}
+            if scene_provider is not None:
+                try:
+                    scene = scene_provider()
+                    scene = scene if isinstance(scene, dict) else {}
+                except Exception as exc:
+                    trace_event(LOGGER, "agent.scene_unavailable", task_id=task_id, error_type=type(exc).__name__)
+                    scene = {}
+
+            def current() -> bool:
+                with self._lock:
+                    return bool(self._tasks.get(task_id) is task and not task.cancelled
+                                and generation == task.generation == self._generation
+                                and not self._shutdown.is_set())
+
+            def local_candidate():
+                candidate = build_fixed_intent_plan(normalized_text, language=language, agent_name=agent_name)
+                if pending_context and not (candidate and len(candidate.actions) == 1
+                                            and candidate.actions[0].name == "return_to_neutral"):
+                    return None
+                # Active social companionship can express a natural greeting
+                # with the body using the same scene as autonomous decisions.
+                # Explicit gripper commands remain exactly their requested action.
+                age = scene.get("frame_age_s")
+                social_ready = (scene.get("companion_enabled") is True and scene.get("autonomous") is True
+                                and scene.get("language_motion_ready", scene.get("control_ready")) is True and scene.get("proximity") == "SAFE"
+                                and isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age <= .25
+                                and scene.get("target_id") is not None and scene.get("head_center") is not None
+                                and scene.get("body_feedback", {}).get("state") != "stalled")
+                if candidate and social_ready:
+                    adapted = []
+                    for action in candidate.actions:
+                        if action.name == "perform_greeting":
+                            simple = normalized_text.strip().lower().rstrip("。.!！,，")
+                            count = 1 if simple in {"你好", "您好", "嗨", "哈喽", "hello", "hi", "hey"} else action.arguments.get("count", 1)
+                            adapted.append(AgentAction("perform_social_skill", {"skill": "greet", "count": count,
+                                                                                "intensity": "normal", "speed": "slow"}))
+                        elif action.name == "perform_response_gesture":
+                            skill = {"neutral": "listen", "curious": "curious", "happy": "happy",
+                                     "cute": "happy", "encouraging": "acknowledge"}.get(action.arguments.get("category"), "listen")
+                            adapted.append(AgentAction("perform_social_skill", {"skill": skill, "count": 1,
+                                                                                "intensity": "normal", "speed": "slow"}))
+                        else:
+                            adapted.append(action)
+                    candidate = InteractionPlan(candidate.version, candidate.reply, tuple(adapted), candidate.requires_confirmation)
+                return candidate
+
+            def validate(candidate):
+                # Re-parse both local and cloud candidates at the shared boundary.
+                try:
+                    return parse_interaction_plan(plan_to_dict(candidate))
+                except Exception as exc:
+                    trace_event(LOGGER, "agent.plan_rejected", task_id=task_id, generation=generation,
+                                reason_code="invalid_plan", error_type=type(exc).__name__)
+                    raise RuntimeError("返回的动作计划无效，请重新发送指令。") from None
+
+            def model_candidate():
+                try:
+                    return self._request_cloud_plan(task, interruption, available_actions)
+                except Exception as exc:
+                    # Providers may echo prompts/images in any error body. Keep
+                    # status/type only; do not pass arbitrary exception text to logs.
+                    import re
+                    status = re.match(r"Model API returned HTTP ([45][0-9]{2})(?:\b|:)", str(exc))
+                    trace_event(LOGGER, "agent.model_failed", task_id=task_id, generation=generation,
+                                http_status=int(status[1]) if status else None, error_type=type(exc).__name__)
+                    if str(exc) == "这句话需要云端模型，请先在 Agent 设置中填写 API Key。":
+                        raise RuntimeError(str(exc)) from None
+                    if status:
+                        raise RuntimeError(f"模型规划失败（HTTP {status[1]}），请检查 Agent 设置后重试。") from None
+                    raise RuntimeError("模型规划失败，请检查模型服务后重试。") from None
+
+            input_source = task.context.get("source") if isinstance(task.context, dict) else None
+            decision = self._decision_graph.decide(
+                kind="voice" if input_source in {"voice", "speech", "microphone"} else "text",
+                event_id=task_id, generation=generation, is_current=current, scene=scene,
+                local_candidate=local_candidate,
+                model_candidate=model_candidate,
+                validate=validate,
             )
-            if pending_context and not (
-                plan and len(plan.actions) == 1 and plan.actions[0].name == "return_to_neutral"
-            ):
-                plan = None
-            source = "local" if plan is not None else "cloud"
-            if plan is None:
-                plan = self._request_cloud_plan(task, interruption, available_actions)
+            plan, source = decision.value, decision.route
+            if plan is None and current():
+                raise RuntimeError("本轮未生成可执行计划，请重新发送指令。")
         except Exception as exc:
             self._finish_failed(task_id, str(exc))
             return
@@ -835,6 +1052,8 @@ class AgentService:
             task.reply = plan.reply
             task.plan_source = source
             task.updated_at = time.time()
+            trace_event(LOGGER, "agent.plan_validated", task_id=task_id, generation=generation,
+                        source=source, actions=[action.name for action in plan.actions])
             LOGGER.info(
                 "agent plan timing | task=%s source=%s queue_ms=%.0f plan_ms=%.0f",
                 task_id, source, (started - task.queued_at) * 1000, (time.monotonic() - started) * 1000,
@@ -850,6 +1069,7 @@ class AgentService:
             if (plan.actions and isinstance(task.context, dict) and task.context.get("defer_motion")
                     and (source == "cloud" or len(plan.actions) > 1)):
                 task.state = "READY"
+                trace_event(LOGGER, "agent.audio_wait", task_id=task_id, generation=generation, timeout_s=45)
                 LOGGER.info(
                     "agent plan ready; waiting for audio | task=%s actions=%s",
                     task_id, [action.name for action in plan.actions],
@@ -881,17 +1101,40 @@ class AgentService:
         try:
             memory_context = self._memory_context()
             catalog = available_actions() if callable(available_actions) else available_actions
-            return client.request_plan(
+            # 只取本轮新鲜快照，不把画面存进任务、历史或记忆文件。
+            with self._lock:
+                provider = self._robot_context_provider
+                visual_generation = self._visual_generation
+            robot_input = provider() if provider is not None else {}
+            if not isinstance(robot_input, dict):
+                robot_input = {}
+            extras = {name: robot_input[name] for name in ("robot_context", "frame_jpeg") if robot_input.get(name) is not None}
+            if extras.get("frame_jpeg") is not None:
+                with self._lock:
+                    # 关闭视觉授权与正在取得画面的请求交错时，也不能漏发取消。
+                    if visual_generation != self._visual_generation:
+                        extras.pop("frame_jpeg", None)
+                    else:
+                        self._visual_clients.add(client)
+            trace_event(LOGGER, "agent.model_started", task_id=task.task_id, generation=task.generation,
+                        visual=extras.get("frame_jpeg") is not None, scene_present=bool(extras.get("robot_context")))
+            plan = client.request_plan(
                 system_prompt=build_system_prompt(settings.agent_name, task.language),
                 original_text=task.original_text,
                 normalized_text=task.normalized_text,
                 **({"conversation_context": interruption} if interruption else {}),
                 **({"available_actions": catalog} if catalog else {}),
                 **({"memory_context": memory_context} if memory_context else {}),
+                **extras,
             )
+            with self._lock:
+                if extras.get("frame_jpeg") is not None and visual_generation != self._visual_generation:
+                    raise RuntimeError("视觉授权已变化，本轮结果已取消。")
+            return plan
         finally:
             with self._lock:
                 self._request_cancellations.pop(task.task_id, None)
+                self._visual_clients.discard(client)
             LOGGER.info(
                 "agent model request released | task=%s elapsed_s=%.3f cancelled=%s merged_context=%s",
                 task.task_id, time.monotonic() - request_started, task.cancelled, bool(interruption),
@@ -925,8 +1168,13 @@ class AgentService:
                 ):
                     return
                 task.state = "COMPLETED"
+                self._refresh_interaction_pending_locked()
                 task.result = result
                 task.updated_at = time.time()
+            motion = result.get("agent_motion", {}) if isinstance(result, dict) else {}
+            trace_event(LOGGER, "agent.plan_dispatched", task_id=task_id, generation=generation,
+                        motion_id=motion.get("motion_id") if isinstance(motion, dict) else None,
+                        actions=[action.name for action in plan.actions], elapsed_ms=round((time.monotonic() - dispatched_at) * 1000))
             self._remember_turn(task.original_text, plan.reply)
         LOGGER.info(
             "agent task completed | task=%s actions=%s dispatch_ms=%.0f",
@@ -942,6 +1190,8 @@ class AgentService:
             if task is None or task.cancelled:
                 return
             task.state = "FAILED"
+            self._refresh_interaction_pending_locked()
             task.error = safe_error
             task.updated_at = time.time()
         LOGGER.warning("agent task failed | task=%s error=%s", task_id, safe_error)
+        trace_event(LOGGER, "agent.task_failed", task_id=task_id, cause="planning_or_dispatch_failed")

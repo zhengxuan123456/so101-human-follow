@@ -137,7 +137,7 @@ class RawCalibrationObservationTest(unittest.TestCase):
         register, motors, kwargs = self.bus.read_calls[0]
         self.assertEqual(register, "Present_Position")
         self.assertEqual(motors, [joint.removesuffix(".pos") for joint in ALL_JOINTS])
-        self.assertEqual(kwargs, {"normalize": False, "num_retry": 0})
+        self.assertEqual(kwargs, {"normalize": False, "num_retry": 1})
         self.robot.get_observation.assert_not_called()
 
     def test_raw_evidence_distinguishes_clipped_values_from_legitimate_endpoints(self):
@@ -225,7 +225,7 @@ class RawCalibrationObservationTest(unittest.TestCase):
         self.assert_one_raw_batch()
         self.assertEqual(self.bus.write_calls, [])
 
-    def test_read_failure_does_not_fall_back_to_another_sample(self):
+    def test_failed_bounded_read_does_not_fall_back_to_another_sample(self):
         self.bus.read_error = ConnectionError("simulated raw read failure")
         with self.assertRaisesRegex(RuntimeError, "simulated raw read failure"):
             self.adapter.read_calibration_observation()

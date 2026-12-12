@@ -112,7 +112,7 @@
               <section id="cameraPanel" class="panel camera-panel">
             <div class="panel-heading">
               <div>
-                <p class="section-kicker">CAMERA · POSE + HAND</p>
+                <p id="cameraPanelKicker" class="section-kicker">CAMERA · POSE + HAND</p>
                 <h2 id="cameraPanelTitle">实时人体与手部姿态</h2>
               </div>
               <span id="previewBadge" class="badge badge-muted">未连接</span>
@@ -183,22 +183,25 @@
                 <h2 id="companionDialogTitle">陪伴模式</h2>
                 <button id="closeCompanionButton" class="dialog-close" type="button" aria-label="关闭陪伴模式窗口">×</button>
               </header>
-              <p class="companion-entry-description">腕部相机看向你，响应手势与互动。进入后可以连接机械臂和相机。</p>
+              <p class="companion-entry-description">开启主动陪伴后，没有指令时我也会看你、找你，并用小幅动作回应。可靠手势可控制夹爪和末端小幅转动；看不清时保持。互动动作结束后继续陪伴，点击停止后不会自行恢复。</p>
               <button id="companionEnterButton" class="button button-agent" type="button"
-                aria-haspopup="dialog" aria-controls="companionWorkspaceDialog">开启陪伴</button>
+                aria-haspopup="dialog" aria-controls="companionWorkspaceDialog">开启主动陪伴</button>
             </div>
           </dialog>
 
           <dialog id="companionWorkspaceDialog" class="mode-dialog companion-workspace-dialog" aria-labelledby="companionWorkspaceTitle">
             <div class="mode-dialog-shell">
-              <header class="mode-dialog-header video-follow-header">
+              <header class="mode-dialog-header video-follow-header companion-attention-header">
                 <h2 id="companionWorkspaceTitle">陪伴模式</h2>
-                <span id="companionBadge" class="badge badge-muted">已关闭</span>
+                <span id="companionBadge" class="badge badge-muted">尚未开始跟脸</span>
+                <button id="companionToggleButton" class="button button-agent" type="button"
+                  aria-describedby="companionDescription companionStatus" disabled>开始主动陪伴</button>
                 <button id="companionDialogStopButton" class="stop-button" type="button" disabled>
                   <span class="stop-symbol" aria-hidden="true"></span>
                   <strong>立即停止机械臂动作</strong>
                 </button>
                 <button id="closeCompanionWorkspaceButton" class="dialog-close" type="button" aria-label="关闭陪伴操作界面">×</button>
+                <p id="companionStatus" class="companion-header-status" role="status">连接机械臂和相机，完成左右跟脸设置后开始主动陪伴。</p>
               </header>
               <div id="companionCameraSlot" class="camera-panel-slot"></div>
               <div class="companion-sidebar">
@@ -212,24 +215,31 @@
                   <button id="companionDisconnectButton" class="button button-danger-outline" type="button" disabled>断开机械臂</button>
                 </form>
                 <p id="companionRobotStatus" role="status">正在读取从臂连接状态…</p>
-                <p id="companionDescription">腕部相机追踪面部，识别张手或握拳时控制夹爪。</p>
+                <p id="companionDescription">主动陪伴开启后，会跟随人脸左右移动，并在画面和活动余量可靠时做协调身体互动；手势可靠时，夹爪与末端跟随手势。水平跟脸不使用腕部 ID4，有余量的多轴技能可按配置使用它。语音和文字优先，互动结束后继续陪伴。</p>
+                <div class="companion-diagnostics" aria-label="情境决策与身体反馈">
+                  <p id="companionAgenticStatus" role="status" aria-live="polite">情境决策状态待更新。</p>
+                  <p id="companionBodyFeedback" role="status" aria-live="polite">身体实测反馈待更新。</p>
+                  <button id="companionBodyRecoveryButton" class="button button-secondary" type="button" hidden disabled>检查并恢复肩肘</button>
+                  <p id="companionBodyRecoveryStatus" role="status" aria-live="polite" hidden></p>
+                </div>
                 <section class="companion-gaze-calibration" aria-labelledby="gazeCalibrationTitle">
                   <div class="companion-heading">
-                    <h3 id="gazeCalibrationTitle">注视方向标定</h3>
-                    <span id="gazeCalibrationBadge" class="badge badge-muted">未标定</span>
+                    <h3 id="gazeCalibrationTitle">左右跟脸设置</h3>
+                    <span id="gazeCalibrationBadge" class="badge badge-muted">待设置</span>
                   </div>
-                  <p id="gazeCalibrationHint">从当前姿态开始，点击后 3 秒自动找脸并标定。</p>
+                  <p id="gazeCalibrationHint">点击后 3 秒开始找脸，只测量底座的左右方向。</p>
+                  <p id="gazeFaceStatus" role="status" aria-live="polite">等待腕部相机画面。</p>
                   <div class="companion-actions">
                     <button id="gazeCalibrationStartButton" class="button button-secondary" type="button"
-                      aria-describedby="gazeCalibrationHint gazeCalibrationStatus" disabled>开始注视标定</button>
+                      aria-describedby="gazeCalibrationHint gazeCalibrationStatus" disabled>设置左右跟脸</button>
                     <button id="gazeCalibrationCancelButton" class="button button-danger-outline" type="button" disabled hidden>取消标定</button>
                   </div>
                   <progress id="gazeCalibrationProgress" class="progress-track" max="100" value="0"
                     aria-label="注视方向标定进度" hidden></progress>
-                  <p id="gazeCalibrationStatus" role="status" aria-live="polite">准备好后点击开始。</p>
+                  <p id="gazeCalibrationStatus" role="status" aria-live="polite">设置完成后，还需点击「开始主动陪伴」。</p>
                   <details>
                     <summary>标定说明</summary>
-                    <p>点击后可以走回镜头前。标定时保持自然姿态，尽量不动；底座和腕部会小幅转动，结果保存在本机。可随时取消，关闭此窗口也会结束标定。</p>
+                    <p>只需一张脸入镜。底座会小幅左右转动并验证方向，腕部 ID4 不参与。该模式只保证左右跟随；镜头高度请在开始前调整。可以随时取消。</p>
                   </details>
                   <details id="gazeCalibrationLastErrorDetails" hidden>
                     <summary id="gazeCalibrationLastErrorSummary">查看上次标定未完成的原因</summary>
@@ -240,15 +250,10 @@
                 <div class="companion-settings">
                   <label class="companion-check" for="companionUnoccupied">
                     <input id="companionUnoccupied" type="checkbox" aria-describedby="companionSearchHint" disabled>
-                    <span>运动范围已物理隔离，允许底座和腕部左右、上下搜索头部</span>
+                    <span>允许底座在原范围内左右找脸</span>
                   </label>
                 </div>
-                <p id="companionSearchHint">头部未入镜时，在原限位内小幅搜索；定位后停止搜索并保持头部居中。请在开启陪伴前勾选。</p>
-                <div class="companion-actions">
-                  <button id="companionToggleButton" class="button button-secondary" type="button"
-                    aria-describedby="companionDescription companionStatus" disabled>开始陪伴</button>
-                </div>
-                <p id="companionStatus" role="status">连接机械臂和腕部相机，完成注视方向标定后开始陪伴。</p>
+                <p id="companionSearchHint">勾选后，在原范围内短暂找你，没找到就休息再找；取消勾选则原位等待。开始前可调整，停止后不会自行恢复。</p>
               </section>
                 <div id="companionAgentSlot"></div>
               </div>
@@ -288,6 +293,7 @@
               <button id="cancelAgentButton" class="button button-danger-outline" type="button" disabled>取消当前交互</button>
             </div>
             <p id="voiceStateText" class="voice-state-text" role="status">语音 Agent 未开启</p>
+            <p id="agentMotionFeedback" class="voice-state-text" role="status" aria-live="polite" hidden></p>
 
             <div id="agentSetupNotice" class="agent-setup-notice">
               <strong>云端对话尚未配置</strong>
@@ -295,7 +301,8 @@
               <button id="noticeSettingsButton" class="link-button" type="button">打开设置</button>
             </div>
 
-            <p class="voice-state-text">对话动作无需摄像头；普通回应完成后回到动作前的位置。停止后不自动回位。</p>
+            <p class="voice-state-text">普通对话动作可以不使用摄像头；全身社交技能需要新鲜相机画面验证距离。普通回应完成后回到动作前的位置，停止后不自动回位。</p>
+            <p class="voice-state-text">本地指令示例：全身打招呼、舒展一下、点头回应；也可以说“舒展一下，然后认真听我说”。</p>
 
             <div id="agentChatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="Agent 对话记录">
               <article class="chat-message assistant-message">
@@ -353,14 +360,14 @@
             </div>
 
             <div id="readOnlyNotice" class="readonly-notice" hidden>
-              另一个浏览器页面正在控制。本页面当前为只读状态。
+              另一个控制台页面正在操作。请关闭其他控制台标签页，仅保留本页；控制权释放后按钮会自动恢复。
             </div>
 
             <div class="control-mode-guide" aria-label="两种控制方式说明">
               <div>
                 <span class="mode-pill agent-mode-pill">Agent 对话动作</span>
                 <strong>连接从臂后即可使用</strong>
-                <small>无需摄像头、采集中立姿势或启动人体跟随；普通回应完成后自动回位。</small>
+                <small>普通对话动作无需采集中立姿势或启动人体跟随；全身社交技能需连接相机验证距离，完成后回到技能开始前的位置。</small>
               </div>
               <div>
                 <span class="mode-pill vision-mode-pill">人体视觉跟随</span>
@@ -629,6 +636,23 @@
             <small>两款自然音色需要联网；试听只播放声音，不会让机械臂动作。男声为年轻清朗风格，实际效果以试听为准。</small>
           </div>
         </div>
+
+        <section class="agentic-settings" aria-labelledby="agenticSettingsTitle">
+          <h3 id="agenticSettingsTitle">主动陪伴的情境决策</h3>
+          <label class="companion-check" for="agenticEnabled">
+            <input id="agenticEnabled" type="checkbox" checked disabled>
+            <span>启用情境决策（LangGraph）</span>
+          </label>
+          <p class="agentic-note">根据当前人物、手势和动作结果选择陪伴行为。无可用模型时使用本地行为；此开关不会连接机械臂或启动运动。</p>
+          <label class="companion-check" for="agenticVisionEnabled">
+            <input id="agenticVisionEnabled" type="checkbox" disabled aria-describedby="agenticVisionNotice agenticVisionDestination">
+            <span>允许将相机画面发送给已配置的模型</span>
+          </label>
+          <p id="agenticVisionNotice" class="agentic-note">开启后，相机画面可能包含你的人脸和周围环境，会连同机器人状态发送到当前已保存的模型服务，用于情境决策和对话理解。画面不会写入诊断日志。每次后端重启后，此授权默认关闭。</p>
+          <p id="agenticVisionDestination" class="agentic-note">模型服务：正在读取配置。</p>
+          <button id="saveAgenticSettingsButton" class="button button-secondary" type="button" disabled>应用情境决策设置</button>
+          <p id="agenticSettingsStatus" role="status" aria-live="polite">正在读取情境决策设置。</p>
+        </section>
 
         <div class="fixed-prompt-notice">
           <span aria-hidden="true">🛡️</span>

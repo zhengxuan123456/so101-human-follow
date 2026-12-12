@@ -36,7 +36,8 @@
       "wrist_roll": 6.0,
       "gripper": 25.0
     },
-    "disable_torque_on_disconnect": true
+    "disable_torque_on_disconnect": true,
+    "agent_excluded_joints": []
   },
   "mapping": {
     "controlled_joints": [
@@ -85,12 +86,30 @@
       "gripper.pos": 100.0
     },
     "absolute_limits": {
-      "shoulder_pan.pos": [-70.0, 70.0],
-      "shoulder_lift.pos": [-70.0, 70.0],
-      "elbow_flex.pos": [-70.0, 70.0],
-      "wrist_flex.pos": [-100.0, 100.0],
-      "wrist_roll.pos": [-100.0, 100.0],
-      "gripper.pos": [0.0, 100.0]
+      "shoulder_pan.pos": [
+        -70.0,
+        70.0
+      ],
+      "shoulder_lift.pos": [
+        -70.0,
+        70.0
+      ],
+      "elbow_flex.pos": [
+        -70.0,
+        70.0
+      ],
+      "wrist_flex.pos": [
+        -100.0,
+        100.0
+      ],
+      "wrist_roll.pos": [
+        -100.0,
+        100.0
+      ],
+      "gripper.pos": [
+        0.0,
+        100.0
+      ]
     },
     "startup_body_abs_limit": 200.0,
     "valid_frames_before_arm": 3,
