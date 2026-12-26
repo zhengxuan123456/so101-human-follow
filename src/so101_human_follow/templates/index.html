@@ -9,10 +9,13 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='agent-theme.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='simulation.css') }}">
+    <script src="{{ url_for('static', filename='vision-ui.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
     <script src="{{ url_for('static', filename='agent-ui.js') }}" defer></script>
     <script src="{{ url_for('static', filename='teaching.js') }}" defer></script>
     <script src="{{ url_for('static', filename='simulation.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='sim-chat.css') }}">
+    <script src="{{ url_for('static', filename='sim-chat.js') }}" defer></script>
   </head>
   <body>
     <div class="app-shell">
@@ -54,6 +57,15 @@
         </div>
 
         <section class="mode-entry-grid" aria-label="选择控制方式">
+          <button id="openSimChat" type="button" aria-haspopup="dialog" aria-controls="simChat">
+            <span class="sc-cube" aria-hidden="true">
+              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+                <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/>
+              </svg>
+            </span>
+            <span><strong>MuJoCo 仿真对话</strong><small>用语音或文字控制虚拟 SO-101，无需连接真机</small></span>
+            <span aria-hidden="true">→</span>
+          </button>
           <button id="openVideoFollowButton" class="mode-entry-card video-entry-card" type="button"
             aria-haspopup="dialog" aria-controls="videoFollowDialog">
             <span class="mode-entry-icon" aria-hidden="true">◉</span>
@@ -130,6 +142,31 @@
               <p id="cameraStatus" class="camera-status" role="status">使用设备管理器中的相机名称。陪伴模式使用腕部相机。</p>
             </form>
 
+            <details id="visionPanel" class="vision-panel">
+              <summary>
+                <strong>人物管理</strong>
+                <span id="visionIdentity">等待相机</span>
+                <span id="visionChannels"></span>
+              </summary>
+              <div class="vision-editor">
+                <p id="visionJoints"></p>
+                <p>在本机保存姓名和人脸特征，用于认人。录入不保存照片，云端画面授权由 Agent 设置另行管理。</p>
+                <div class="vision-row">
+                  <label class="camera-name-field" for="visionName">
+                    <input id="visionName" type="text" maxlength="32" autocomplete="off"
+                      placeholder="姓名，填写已有名字可追加样本" aria-label="录入姓名" disabled>
+                  </label>
+                  <label class="companion-check" for="visionConsent">
+                    <input id="visionConsent" type="checkbox" autocomplete="off" disabled>本人同意录入
+                  </label>
+                  <button id="visionEnroll" type="button" class="button button-agent"
+                    aria-describedby="visionHint" disabled>录入当前人脸</button>
+                </div>
+                <p id="visionHint">正在读取本机人物状态…</p>
+                <p id="visionResult" role="status" hidden></p>
+                <ul id="visionPeople" aria-label="本机已录入的人物"></ul>
+              </div>
+            </details>
             <div class="video-stage">
               <img id="videoFeed" alt="摄像头人体与手部姿态识别画面" hidden>
               <div id="videoFallback" class="video-fallback">
@@ -217,6 +254,12 @@
                 <p id="companionRobotStatus" role="status">正在读取从臂连接状态…</p>
                 <p id="companionDescription">主动陪伴开启后，会跟随人脸左右移动，并在画面和活动余量可靠时做协调身体互动；手势可靠时，夹爪与末端跟随手势。水平跟脸不使用腕部 ID4，有余量的多轴技能可按配置使用它。语音和文字优先，互动结束后继续陪伴。</p>
                 <div class="companion-diagnostics" aria-label="情境决策与身体反馈">
+                  <p id="companionVisionInput" class="agentic-note">正在检查腕部相机画面…</p>
+                  <details>
+                    <summary>六轴工作范围与实测余量</summary>
+                    <p class="agentic-note">角度相对于校准中点，按归一化正方向估算。无角度标记时为归一化数值，夹爪为开合百分比。余量按负向、正向排列，反馈过期时不显示。</p>
+                    <div id="companionTravel" style="white-space:pre-line;line-height:1.8;font-variant-numeric:tabular-nums"></div>
+                  </details>
                   <p id="companionAgenticStatus" role="status" aria-live="polite">情境决策状态待更新。</p>
                   <p id="companionBodyFeedback" role="status" aria-live="polite">身体实测反馈待更新。</p>
                   <button id="companionBodyRecoveryButton" class="button button-secondary" type="button" hidden disabled>检查并恢复肩肘</button>
@@ -637,13 +680,24 @@
           </div>
         </div>
 
-        <section class="agentic-settings" aria-labelledby="agenticSettingsTitle">
-          <h3 id="agenticSettingsTitle">主动陪伴的情境决策</h3>
+        <section id="scVisionSettings" class="agentic-settings" aria-labelledby="scVisionTitle" hidden>
+          <h3 id="scVisionTitle">仿真对话 · 真实相机</h3>
+          <label class="companion-check" for="scDialogShare">
+            <input type="checkbox" id="scDialogShare" disabled aria-describedby="scDialogTarget scDialogNotice">
+            <span>允许将当前相机画面发送给已配置的模型</span>
+          </label>
+          <p class="agentic-note" id="scDialogTarget"></p>
+          <p class="agentic-note" id="scDialogNotice">勾选或取消后立即保存，与仿真窗口同步。调用模型时会发送一张原图，可能包含人脸和周围环境。切换相机、修改模型连接或结束仿真后需要重新授权。此处不授权真机陪伴。</p>
+          <p id="scDialogGrant" role="status" aria-live="polite"></p>
+        </section>
+        <section id="physicalAgentSettings" class="agentic-settings" aria-labelledby="agenticSettingsTitle">
+          <h3 id="agenticSettingsTitle">对话视觉与主动陪伴</h3>
           <label class="companion-check" for="agenticEnabled">
             <input id="agenticEnabled" type="checkbox" checked disabled>
             <span>启用情境决策（LangGraph）</span>
           </label>
           <p class="agentic-note">根据当前人物、手势和动作结果选择陪伴行为。无可用模型时使用本地行为；此开关不会连接机械臂或启动运动。</p>
+          <p class="agentic-note">首次使用请先在底部保存模型和 API Key，再勾选下方授权并点击“应用情境决策设置”。语音转成文字后配合腕部相机快照发送，聊天气泡会标明本轮是否带图。</p>
           <label class="companion-check" for="agenticVisionEnabled">
             <input id="agenticVisionEnabled" type="checkbox" disabled aria-describedby="agenticVisionNotice agenticVisionDestination">
             <span>允许将相机画面发送给已配置的模型</span>
@@ -824,5 +878,6 @@
         </section>
       </div>
     </dialog>
+    {% include 'sim-chat.html' %}
   </body>
 </html>

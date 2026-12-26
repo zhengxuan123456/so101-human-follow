@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from so101_human_follow.agent_client import AgentClientError
 from so101_human_follow.agentic_runtime import AgenticRuntime, safe_scene
+from so101_human_follow.config import ALL_JOINTS
 
 JPEG = b"\xff\xd8test\xff\xd9"
 
@@ -148,6 +149,84 @@ class AgenticRuntimeTest(unittest.TestCase):
         self.runtime._tick()
         self.assertEqual(self.applied[0]["intensity"], 1.0)
 
+    def test_explicit_local_joint_hold_keeps_local_planning_without_image_consent(self):
+        self.service.available = True
+        for state, field, joints in (
+                ("stalled", "stalled_joints", ["elbow_flex.pos"]),
+                ("held", "held_joints", ["shoulder_lift.pos", "elbow_flex.pos"]),
+                ("fault", "stalled_joints", ["wrist_roll"]),
+                ("partial_hold", "held_joints", ["gripper.pos"])):
+            with self.subTest(state=state):
+                self.scene["body_feedback"] = {"state": state, field: joints}
+                self.runtime._next_decision_at = 0
+                self.applied.clear()
+                with self.assertLogs("so101_human_follow.agentic", level="INFO") as logs:
+                    self.runtime._tick()
+                self.assertEqual(len(self.applied), 1)
+                self.assertEqual(self.applied[0]["source"], "local")
+                self.assertEqual(self.runtime.status()["state"], "observing")
+                self.assertIn('"held_joints":', "\n".join(logs.output))
+        self.assertFalse(any(self.observed))
+        self.assertFalse(self.service.calls)
+
+    def test_scoped_joint_hold_allows_authorized_model_request_and_result(self):
+        self.scene["body_feedback"] = {"state": "stalled", "stalled_joints": ["elbow_flex"]}
+        self.begin_model()
+        sent_scene = self.service.calls[0][0]
+        self.assertEqual(sent_scene["body_feedback"], {
+            "state": "stalled", "stalled_joints": ["elbow_flex.pos"], "scope_valid": True})
+        self.assertEqual(safe_scene(sent_scene)["body_feedback"], sent_scene["body_feedback"])
+        self.finish_model()
+        self.assertEqual(self.applied[-1]["source"], "model")
+        self.assertEqual(self.applied[-1]["behavior"], "curious")
+        self.assertEqual(self.scene["body_feedback"]["state"], "stalled", "决策不清除执行层暂停")
+
+    def test_scoped_hold_arriving_during_model_request_does_not_cancel_decision(self):
+        self.begin_model()
+        cancelled = self.service.cancelled
+        self.scene["body_feedback"] = {"state": "held", "held_joints": ["shoulder_lift.pos", "elbow_flex.pos"]}
+        self.runtime._tick()
+        self.assertFalse(self.runtime._job.cancelled)
+        self.assertEqual(self.service.cancelled, cancelled)
+        self.finish_model()
+        self.assertEqual(self.applied[-1]["source"], "model")
+
+    def test_unscoped_or_malformed_fault_never_starts_model_or_applies(self):
+        self.service.available = True
+        self.runtime.configure(True, True)
+        for feedback in (
+                {"state": "stalled"},
+                {"state": "held", "held_joints": []},
+                {"state": "partial_hold", "held_joints": "elbow_flex.pos"},
+                {"state": "fault", "held_joints": ["unknown_axis.pos"]},
+                {"state": "stalled", "stalled_joints": ["elbow_flex.pos", "invalid-joint"]},
+                {"state": "stalled", "stalled_joints": ["elbow_flex.pos", None]},
+                {"state": "fault", "held_joints": list(ALL_JOINTS)},
+                {"state": "held", "held_joints": ["elbow_flex.pos"], "scope_valid": False}):
+            with self.subTest(feedback=feedback):
+                self.scene["body_feedback"] = feedback
+                self.runtime._tick()
+                self.assertFalse(self.applied)
+                self.assertFalse(self.service.calls)
+                self.assertFalse(any(self.observed), "被拒场景不取图")
+                self.assertEqual(self.runtime.status()["reason_code"], "body_feedback_hold")
+
+    def test_local_hold_does_not_override_control_safety_or_priority(self):
+        self.scene["body_feedback"] = {"state": "stalled", "stalled_joints": ["elbow_flex.pos"]}
+        for key, value, reason in (("control_ready", False, "control_not_ready"),
+                                   ("proximity", "TOO_CLOSE", "unsafe_proximity"),
+                                   ("user_pending", True, "user_priority"),
+                                   ("hand_active", True, "hand_priority"),
+                                   ("agent_motion", True, "agent_motion_active"),
+                                   ("companion_enabled", False, "companion_inactive")):
+            with self.subTest(key=key):
+                old = self.scene.get(key, True)
+                self.scene[key] = value
+                self.runtime._tick()
+                self.assertFalse(self.applied)
+                self.assertEqual(self.runtime.status()["reason_code"], reason)
+                self.scene[key] = old
+
     def test_real_engine_motion_dict_and_control_readiness_contract(self):
         self.scene.update({"agent_motion": {"state": "IDLE", "active": False},
                            "head_state": "verified", "body_feedback": {"state": "commanded"},
@@ -180,7 +259,8 @@ class AgenticRuntimeTest(unittest.TestCase):
     def test_late_models_cannot_restore_after_stop_or_scene_change(self):
         for key, value in (("epoch", 5), ("camera_session", 3), ("companion_session", 9),
                            ("target_id", "person-2"), ("user_pending", True), ("companion_enabled", False),
-                           ("proximity", "UNKNOWN"), ("head_center", [0.95, 0.5])):
+                           ("proximity", "UNKNOWN"), ("head_center", [0.95, 0.5]),
+                           ("body_feedback", {"state": "fault"})):
             with self.subTest(key=key):
                 self.setUp()
                 self.begin_model()

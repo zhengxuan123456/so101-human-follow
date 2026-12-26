@@ -1,17 +1,29 @@
 # SO-101 Human Follow
 
-**版本 1.4.0** · [v1.4 发布页](https://github.com/zhengxuan123456/so101-human-follow/releases/tag/v1.4) · Windows 本地网页控制台
+**版本 1.5.0** · [v1.5 发布页](https://github.com/zhengxuan123456/so101-human-follow/releases/tag/v1.5) · Windows 本地网页控制台
 
 让 SO-101 通过相机关注人、跟随手势，并使用文字、语音和协调身体动作进行陪伴互动。项目基于 Python、Flask、LeRobot 和 MediaPipe，提供视频跟随、对话、陪伴、MuJoCo 仿真、动作编排与主从臂示教入口。
 
-1.4 的主要变化是将 **可选 VLM/LLM、共享 LangGraph 决策、本地多轴技能和实测反馈监督** 接入同一控制链。模型选择受限的技能，本地控制器决定是否执行；机械臂串口仍由一个执行层管理。
+**第一次体验**可以先运行预览服务，打开「MuJoCo 仿真对话」，输入“点头两次”。接入摄像头后，保持单人入镜，等虚拟机械臂主动问候。整个过程无需连接从臂。依赖、场景及模型准备见[快速开始](#快速开始)。
+
+## v1.5 的主要变化
+
+| 功能 | 具体变化 |
+| --- | --- |
+| 仿真对话 | 独立的仿真会话，语音、文字、动作确认与虚拟关节反馈 |
+| 相机与跟随 | 电脑或腕部相机作为真实输入。明确请求并确认手部或人体跟随，缺失的通道分别保持 |
+| 主动陪伴 | 根据入镜、回来、挥手、举手、歪头和空闲选择回应。用户输入、停止或场景变化会影响待执行的动作 |
+| 本地记忆 | 仿真偏好按配置目录保存，和主控制台对话、人物库分开管理 |
+| 视觉与实物执行 | 支持局部可见通道、可选人物库和人体框。部分关节暂停时，仅对仍符合条件的轴派发适用动作 |
+
+**阅读顺序**　[仿真操作与六轴映射](docs/SIMULATION.md) · [本机视觉与人物管理](docs/VISION.md) · [系统架构与源码](ARCHITECTURE.md) · [决策和动作排查](AGENTIC_ROBOTICS.md)
 
 > 本版本属于需要按设备、姿态和负载调校的开发项目。离线测试通过不代表所有真机负载场景已通过验收；当前仍可能因带载静差与停滞判定不匹配而暂停肩肘。前端的中性暂停提示不解除故障保护。详见[已知限制](#已知限制)。
 
 ## 从哪里开始
 
 - 想安装并操作：看[快速开始](#快速开始)和[陪伴模式](#陪伴模式)。
-- 想理解此次重构：看[1.4 重构内容](#14-重构内容)、框架与模块说明，以及 [ARCHITECTURE.md](ARCHITECTURE.md)。
+- 想了解真机控制的演进：看[1.4 重构内容](#14-重构内容)、框架与模块说明，以及 [ARCHITECTURE.md](ARCHITECTURE.md)。
 - 想定位不动作、打断或暂停：看[日志与恢复](#日志与恢复)及 [AGENTIC_ROBOTICS.md](AGENTIC_ROBOTICS.md)。
 - 历史版本和本次发布记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -30,7 +42,7 @@
 | 现场排查 | 已有后台日志 | 新增可关联的 `robot_event`；目标、实测、相位、等待原因与恢复阶段分别记录 |
 | 界面提示 | 身体故障会持续显示红色详情 | 身体故障详情留在日志，页面保留中性的暂停状态和恢复入口；连接或显式操作错误仍提示 |
 
-### 当前代码框架
+### 主控制台的代码框架
 
 输入层接收文字、浏览器语音和本地视觉结果；任务服务与情境运行时共享决策图。经过校验的计划由本地技能层编译，交给 ControlEngine 仲裁、限幅和写前检查，再由唯一串口执行层下发。编码器反馈与诊断日志用于核对实际执行结果。
 
@@ -59,6 +71,10 @@
 | `robot_adapter.py`、`safe_range.py`、`safety.py` | LeRobot 适配、原始编码器和工作范围 | 串口、舵机校准、限位或保位 |
 | `pose_detector.py`、`camera_device.py`、`gaze_controller.py`、`gaze_storage.py` | 本地检测、相机、注视测量与保存 | 人脸不可靠、相机无画面、跟脸设置失败 |
 | `robot_trace.py` | 脱敏、限长的结构化诊断事件 | 对齐一次决策、写入与反馈 |
+| `sim_chat.py`、`static/sim-chat.js` | 仿真会话、语音文字、动作和画面 | 对话、确认、动作播放 |
+| `sim_camera.py`、`sim_follow.py` | 真实相机接入和虚拟关节目标 | 预览、发图授权、有效轴和跟随超时 |
+| `sim_companion.py`、`companion_memory.py` | 仿真事件与偏好 | 主动问候、冷却、安静模式、写入错误 |
+| `perception/` | 视觉特征融合、跟踪、人物库和后台补充检测 | 人脸歧义、身体局部可见与人员切换 |
 | `simulation.py`、`teach_recording.py`、`teach_trajectory.py` | 仿真、动作库、示教和轨迹回放 | 预览、录制、保存与连续回放 |
 | `scripts/`、`models/`、`tests/` | 视觉资源下载、本地检测模型与离线回归 | 模型资源缺失或验证失败 |
 
@@ -92,6 +108,8 @@ python -m pip install -e ".[web,agentic,simulation]"
 
 仿真还需要兼容 SO-101 的 MJCF 场景和网格。默认寻找项目旁边的 `mujoco_sim\scene.xml`；也可在启动前将 `$env:SO101_MUJOCO_MODEL` 设置为场景 XML 的路径。
 
+可选的人脸比对与人体框资源分别通过 `python scripts/download_sface.py` 和 `python scripts/download_body_detector.py` 准备，详见[本机视觉](docs/VISION.md)。基础仿真不要求录入人物。
+
 ### 2. 配置本机设备
 
 编辑自己的 `config.json`，至少核对：
@@ -111,7 +129,7 @@ python -m pip install -e ".[web,agentic,simulation]"
 - 预览或仿真：运行 `start_web_preview.bat`。
 - 允许网页连接真机：运行 `start_web_robot.bat`，按提示确认。
 
-也可从项目根目录运行：
+以下命令用于从项目根目录启动允许手动连接真机的服务。仅预览时省略 `--enable-robot`。
 
 ```powershell
 $env:PYTHONPATH = "$PWD\src"
@@ -119,6 +137,15 @@ python -m so101_human_follow.web_app --config config.json --http-port 7860 --ena
 ```
 
 打开 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)。服务启动本身不会连接机械臂或开启运动；由你在页面连接设备并启动对应模式。
+
+## 仿真中的主动陪伴与持续跟随
+
+- **主动陪伴**会按事件选择短回应。不要在输入框中留下未发送的文字。保持预览可见，确认“偏好与记忆”没有设成安静。
+- **持续跟随**需要单独开启。连接相机后点击快捷按钮、说出或输入“开启手部跟随”，再确认。手部模式控制 ID1、4、5、6，人体模式控制 ID3–6。两种模式都可说“停止跟随”。
+- **视觉对话**需要先配置支持图片的模型，再在当前仿真的真实相机区域授权。若希望自动观察事件也可使用模型，再打开“允许主动看图”。关键点预览和本地跟随都无需发图。
+- **仿真偏好**通过“以后叫我小鱼”“我在工作”“继续陪我”等明确口令设置。在“偏好与记忆”查看或清空。写入失败时当前修改可能只在内存生效。
+
+[仿真使用说明](docs/SIMULATION.md) 包含各轴映射、触发间隔、数据范围和故障排查。
 
 ## 本地能力与可选云端模型
 
@@ -130,7 +157,7 @@ python -m so101_human_follow.web_app --config config.json --http-port 7860 --ena
 
 在「Agent 设置」中保存服务配置。Key 默认只保留在后端进程内存中；重启后需重新填写。`models/` 放的是 BlazeFace、YuNet、MediaPipe 人体/手部等检测资源，不包含通用 VLM/LLM 权重。
 
-云端视觉默认关闭。需要时勾选「允许将相机画面发送给已配置的模型」，再点击「应用情境决策设置」。画面可能含人脸和周围环境，将发送至界面显示的服务。后端重启或模型配置变化会撤销授权；画面不写入诊断日志。API Key 或视觉开关本身不会启动机械臂。
+主控制台的云端视觉默认关闭。需要时勾选「允许将相机画面发送给已配置的模型」，再点击「应用情境决策设置」。画面可能含人脸和周围环境，将发送至界面显示的服务。后端重启或模型配置变化会撤销授权；画面不写入诊断日志。API Key 或视觉开关本身不会启动机械臂。
 
 模型只能选择 schema 允许的语义动作和有限参数；不能通过云端返回任意关节目标或改安全阈值。本版本没有加入 VLA 策略、世界模型训练或强化学习训练。
 
@@ -192,7 +219,7 @@ python -m so101_human_follow.web_app --config config.json --http-port 7860 --ena
 
 ## 升级已有安装
 
-1. 保留自己的 `config.json`、`safety_profile.json`、LeRobot 校准记录、`action_library/` 和需要的本地对话记忆。
+1. 保留自己的 `config.json`、`safety_profile.json`、LeRobot 校准记录、`action_library/`、`agent_memory.json` 和 `memory/companion.json` 等本机数据。
 2. 更新源码与依赖。不要用示例配置覆盖本机设备配置，也不要把本机运行数据提交到仓库。
 3. 停止原控制台后重新启动，并刷新浏览器。云端 Key 需重新填写，视觉授权需重新应用。
 4. 设备、相机方向、校准或项目目录变化时重新检查跟脸设置。注视状态按项目目录隔离保存，复制到另一目录不会保证继承原设置。
@@ -205,7 +232,7 @@ python -m so101_human_follow.web_app --config config.json --http-port 7860 --ena
 ```powershell
 $env:PYTHONPATH = 'src'
 python -B -m unittest discover -s tests -p 'test_*.py'
-node --test tests/test_social_ui.cjs tests/test_agentic_ui.cjs tests/test_gaze_ui.cjs tests/test_simulation_api.cjs tests/test_teaching_ui.cjs
+node --test tests/test_social_ui.cjs tests/test_agentic_ui.cjs tests/test_gaze_ui.cjs tests/test_simulation_api.cjs tests/test_teaching_ui.cjs tests/test_vision_ui.cjs
 ```
 
 测试覆盖共享图、模型错误与授权竞态、任务抢占、延迟/量化负载模拟、目标提交、冻结与恢复、停止、前端状态和示教等。具体发布验证结果见 [CHANGELOG.md](CHANGELOG.md)。测试使用模拟硬件；真机表现需要单独验收。

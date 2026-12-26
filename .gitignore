@@ -17,6 +17,8 @@ agent_preferences.json
 agent_preferences.backup.json
 .agent_preferences.json.*.tmp
 agent_memory.json
+/memory/companion.json
+/memory/.companion-*.tmp
 agent_memory.json.*
 .agent_memory.json.*
 .env
@@ -30,3 +32,10 @@ dist/
 
 # Local-only flowcharts
 /docs/flowcharts/
+/ARCHITECTURE.html
+/当前代码框架与排查指南.html
+
+# Optional local vision models and private face gallery
+/models/face_recognition_sface_2021dec.onnx
+/models/rtmdet-nano-person.onnx
+people.sqlite3*

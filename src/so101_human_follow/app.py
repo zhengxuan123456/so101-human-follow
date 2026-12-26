@@ -187,6 +187,11 @@ def run(config: AppConfig, *, enable_robot: bool) -> int:
                     valid_features = frozenset()
                     last_center_x = None
 
+            if set(detection.failed_channels) & {"pose", "hand"}:
+                features, valid_features = None, frozenset()
+                if armed:
+                    armed = False
+                    print("Vision detector unavailable: DISARMED. Manual re-arm is required.")
             if detection.reason in {"person changed", "multiple people"} and armed:
                 armed = False
                 print(f"{detection.reason}: immediately DISARMED. Manual re-arm is required.")

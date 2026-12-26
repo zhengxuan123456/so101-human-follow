@@ -1,8 +1,34 @@
-# SO-101 1.4：代码架构与重构指南
+# SO-101 v1.5 代码架构与模块导航
 
-版本 **1.4.0**，发布标签 `v1.4`。安装与使用见 [README](README.md)，事件字段与排查见 [AGENTIC_ROBOTICS.md](AGENTIC_ROBOTICS.md)。
+软件包 **1.5.0**。先按网页入口选择执行路径，再判断当前事件能否发起任务。安装见 [README](README.md)，仿真操作见 [SIMULATION](docs/SIMULATION.md)，模型与控制事件见 [AGENTIC_ROBOTICS](AGENTIC_ROBOTICS.md)。
 
-## 这次重构做了什么
+## 六个部分怎样协作
+
+| 主题 | 数据从哪里来 | 输出及边界 |
+| --- | --- | --- |
+| 系统总览 | `web_app.create_app` 组装控制台服务、动作库、编辑器和独立仿真对话 | `SimulationChat` 只接受模型路径、动作库、配置、动作翻译函数、设置读取函数及记忆路径 |
+| 视觉感知 | 主控制台使用 `VisionPipeline`，仿真使用 `SimCamera` 和 `MediaPipePoseDetector` | 当前观测包含有效特征、时间和场景状态。画面预览、跟随特征、模型快照分别处理 |
+| Agent 决策 | 主服务和真机情境运行时共享图实例。仿真 `VirtualAgent` 使用独立的服务实例和同一套图逻辑 | 选择本机或可选模型候选，校验后交由目标入口执行。连续跟随由本地控制循环更新 |
+| 记忆系统 | 明确的仿真偏好、仿真近期消息、主服务对话、主控制台人物库 | 分别写入 `memory/companion.json`、内存队列、`agent_memory.json` 及本机 SQLite。各自有独立生命周期 |
+| MuJoCo 仿真 | 点击、语音、文字、场景事件或已确认跟随 | `ChatWorld` 更新虚拟关节并返回画面。仿真对话没有真机执行回调 |
+| 真机控制 | 通过控制权与状态检查的任务、陪伴意图与可靠通道 | `ControlEngine` 在本地仲裁，由 `SO101RobotAdapter` 写入并观察硬件反馈 |
+
+### 例一　相机看到人后，虚拟臂先挥手
+
+1. 仿真窗口连接相机并刷新预览。页面可见且没有输入、朗读或待确认任务时，浏览器发起 `companion-tick`。
+2. `SimulationChat._social_tick` 读取近期场景，检查是否已有跟随、动作或错误。`SocialEvents.observe` 用连续帧、姿势变化和冷却判断事件。
+3. 首次入镜走本地问候。其他部分事件在获得额外授权后可尝试视觉模型。偏好可以让默认动作换成另一项，或者选择静候。
+4. 模型等待期间不占用仿真会话锁。返回后核对任务代次、目标、相机、动作编号和当前任务。未过期的短动作交给 `ChatWorld`，文字和朗读由网页呈现。
+
+### 例二　让虚拟臂持续跟手
+
+`VirtualAgent._follow_plan` 识别明确请求，绑定相机会话并要求确认。确认后 `ChatWorld._start_follow` 从当前关节读数建立跟随对象。后续 `SimFollow.update` 逐通道预热、映射、平滑和限幅。某一通道暂时丢失可保持该轴。停止、换相机或超时会结束跟随。详见[六轴映射](docs/SIMULATION.md#六轴分别怎样动)。
+
+### 例三　真机动作只有部分关节能用
+
+诊断能明确定位到具体受限轴时，本地规划会筛选可参与的关节，写入前再次检查。已暂停的轴不能因回位、取消、语音等待或降级而被重新写入。无法界定故障范围时拒绝相关动作。诊断细节见[真机执行排查](AGENTIC_ROBOTICS.md)。
+
+## v1.4 奠定的真机控制架构
 
 1. **统一决策入口**：文字、语音和自主事件共享 `UnifiedDecisionGraph`；`AgentService` 创建图实例，`AgenticRuntime` 复用它。真实节点为 `assess_event`、`select_local`、`select_model`、`validate_result`。
 2. **分开慢决策与快控制**：后台线程观察缓存场景、请求可选模型和产生有时限的行为意图；已有 `ControlEngine` 负责实时仲裁、读取编码器和发送目标。模型延迟不进入电机控制周期。
@@ -20,7 +46,8 @@ so101-human-follow/
 ├── src/so101_human_follow/  # Python 业务包：下面的模块表对应这里
 │   ├── static/             # 浏览器控制器、对话/示教/仿真脚本与样式
 │   └── templates/          # Flask/Jinja 页面模板
-├── scripts/                # 四个视觉模型下载与校验脚本
+├── scripts/                # 视觉模型下载与校验脚本
+├── docs/                  # 仿真操作与本机视觉说明
 ├── tests/                  # 模拟反馈、接口、图路由与前端回归
 ├── models/                 # 本地检测资源；不是通用 VLM 权重目录
 ├── config.example.json     # 可公开的配置模板
@@ -65,12 +92,19 @@ so101-human-follow/
 | `robot_trace.py` | 有界结构化诊断事件和关联字段，排除凭证与图像等私有载荷 |
 | `speech_normalizer.py` | 语音识别文本与本地口令规范化 |
 | `speech_synthesis.py` | 在线/本地音色、合成、取消与播放准备 |
+| `perception/` | 人脸、人体、手部、观测融合、目标连续性和本机人物管理，见[视觉说明](docs/VISION.md) |
+| `sim_chat.py` | `SimulationChat` 管理接口和会话，`VirtualAgent` 负责对话，`ChatWorld` 承担虚拟执行 |
+| `sim_camera.py` | 选择设备、获取相机预览、关键点叠加、授权快照与有效期检查 |
+| `sim_follow.py` | 仿真人体 / 手部通道、预热、重获和超时 |
+| `sim_companion.py` | 场景事件、互动节奏、本地方案及模型候选约束 |
+| `companion_memory.py` | 仿真偏好字段校验、显式口令、替换写入与失败提示 |
+| `templates/sim-chat.html`、`static/sim-chat.js` | 对话、预览、跟随确认、朗读、偏好界面与主动观察 |
 | `simulation.py` | MuJoCo 渲染、动作库、动作编辑与预览 |
 | `teach_recording.py` | 主臂/从臂示教录制及保存 |
 | `teach_trajectory.py` | 实测轨迹、时序、连续回放及相关校验 |
 | `viewer.py` | 视频跟随的图像显示与可视化辅助 |
 
-## 正常调用链
+## 主控制台与真机调用链
 
 文字/语音：`web_app → AgentService → 共享决策图 → 本地/模型候选 → 校验 → 图外派发 → ControlEngine → RobotAdapter`。
 
@@ -100,6 +134,6 @@ so101-human-follow/
 
 先检查启动版本和控制权，再看 `decision.*`/`agentic.*` 是否产生有效意图，接着看 `command_*`、`companion_feedback.write_accepted` 与实际关节列表，最后对照编码器和 `body_*` 首次故障。不要把“发送成功”当成动作完成。
 
-## 本版边界
+## 真机验证边界
 
 1.4 完成架构整合和离线回归；当前真机带载静差与停滞判断仍需继续适配。已有 ID3 在接近名义端点时触发保护的记录，前端改为中性暂停提示仅是显示调整。普通 RGB 的 SAFE/SLOW 等级不是厘米级测距，也不是无碰撞证明。实际运动效果应在固定、隔离的工作范围内验收。

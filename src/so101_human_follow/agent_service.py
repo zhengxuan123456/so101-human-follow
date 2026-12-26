@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 import copy
+import re
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from .agent_client import AgentClientSettings, OpenAICompatibleClient, validate_
 from .agent_memory import AgentMemory
 from .agent_schema import (
     InteractionPlan,
+    PLAN_VERSION,
     AgentAction,
     build_fixed_intent_plan,
     build_system_prompt,
@@ -87,6 +89,8 @@ class AgentTask:
     emergency_stop: bool = field(default=False, repr=False)
     queued_at: float = field(default_factory=time.monotonic, repr=False)
     plan_source: str | None = None
+    image_attached: bool = False
+    visual_action_session: tuple | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -102,7 +106,65 @@ class AgentTask:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "plan_source": self.plan_source,
+            "image_attached": self.image_attached,
         }
+
+
+# User speech and the model's reply must both respect the contact boundary.
+_CONTACT = re.compile(
+    r"(?:抓|夹(?!爪)|捏|咬|握|碰|拉|抱).{0,9}(?:手(?!势|动|机|套)|胳膊|指头|脸|人身|脚|头发)"
+    r"|(?:手指|手掌|指头|胳膊|我的手|你的手|把手).{0,12}(?:夹爪|夹住|抓住|合上|闭合|伸过来|放过来)"
+    r"|(?:夹爪|爪子).{0,10}(?:合上|靠近|夹住|抓住).{0,8}(?:手|指头|脸|胳膊)"
+    r"|(?:找|靠近|追|对准).{0,6}(?:我的手指|我的手掌|我的手臂)|(?:把手|手指).{0,6}(?:伸进|放进|放到).{0,6}(?:爪|夹)"
+    r"|(?:抓|夹|捏|咬)住?我(?:吧|一下|$)|握握?手"
+    r"|\b(?:grab|pinch|grip|squeeze|clamp|hold|touch|shake).{0,18}\b(?:hands?|fingers?|arms?|face|me)\b"
+    r"|\b(?:hand|finger)s?.{0,22}\b(?:gripper|claw)\b", re.I)
+_VISUAL_ACTION = re.compile(
+    r"(?:看到|看见|发现|识别|根据(?:当前|现在的)?(?:画面|图像|镜头|照片|手势|表情)|看着|如果我|当我|我举手|我挥手|我笑).{0,22}(?:你也|就|请|给我|做个|回应|模仿|跟着)"
+    r"|(?:模仿|照着).{0,6}(?:我|手势)|\b(?:when|if) (?:i |you see)|\bimitate my\b", re.I)
+_VISUAL_QUESTION = re.compile(
+    r"(?:看(?:得|不)?(?:到|见)|看清|画面里|镜头里|相机里|我穿|我戴|我.{0,6}(?:衣服|发色|头发|什么颜色|什么手势|在笑|表情|几根手指|长什么样|拿着什么))"
+    r"|\b(?:can you see|what (?:am i|do you see)|my (?:shirt|hair)|am i smiling|how many fingers)\b", re.I)
+_SIGHT_CLAIM = re.compile(
+    r"(?:我(?:能|可以|刚才|已经|确实)?看(?:到|见|清)|能看[见到]|看[见到]了|(?:图|画面|镜头)[中里](?:有|是)|"
+    r"你(?:今天|现在|刚才)?(?:看起来|看上去|穿着|笑得|正在笑|在笑|笑了|的头发是)|"
+    r"\bi (?:can see|saw)|you (?:look|are wearing|are smiling)\b)", re.I)
+
+
+def _say(language: str, zh: str, en: str) -> InteractionPlan:
+    return InteractionPlan(PLAN_VERSION, en if language == "en" else zh, (), False)
+
+
+def _no_image(scene: dict, language: str) -> InteractionPlan:
+    if scene.get("simulation"):
+        if not scene.get("camera_ready"):
+            return _say(language, "还没有实时画面，请在仿真窗口选择真实相机并点击“连接相机”。",
+                        "Choose a real camera and connect it in this simulation first.")
+        seen = [label for key, label in (("face_visible", "人脸"), ("body_visible", "肩部"),
+                                        ("arm_visible", "手臂"), ("hand_visible", "手")) if scene.get(key)]
+        detail = "本机检测到了" + "、".join(seen) if seen else "相机有画面，暂时没有检测到人"
+        if scene.get("hand_raised"):
+            detail += "，手腕在肩膀上方"
+        if not scene.get("vision_configured"):
+            hint = "请先在仿真 Agent 设置里保存模型和 API Key，再勾选发图授权。"
+        elif not scene.get("vision_authorized"):
+            hint = "请在仿真窗口的真实相机下方勾选发图授权，再问我一次。"
+        else:
+            hint = "请等相机画面更新后再试。"
+        return _say(language, detail + "。本轮没有附图，无法判断发色、发型或衣着。" + hint,
+                    ("Local detection found a person or hand. " if seen else "No person detected. ")
+                    + "No photo was sent. Check model settings and camera sharing in the simulation.")
+    if scene.get("face_visible"):
+        detail = "本机检测到了人脸"
+    elif scene.get("hand_visible"):
+        detail = "本机检测到了手"
+    elif scene.get("camera_ready"):
+        detail = "腕部相机有画面"
+    else:
+        detail = "当前没有可用的腕部相机画面"
+    hint = "需要先开启画面授权。" if scene.get("vision_authorized") is False else "我无法确认外观或表情。"
+    return _say(language, detail + "，这轮模型没收到图片。" + hint,
+                "No camera image was attached this turn. I can't verify visual details.")
 
 
 class AgentService:
@@ -931,6 +993,17 @@ class AgentService:
             finally:
                 self._queue.task_done()
 
+    def settings_snapshot(self) -> AgentSettings | None:
+        """Internal immutable connection settings. Never serialize this object."""
+        with self._lock:
+            return self._settings
+
+    def _local_view_plan(self, task: AgentTask, scene: dict) -> InteractionPlan | None:
+        return None
+
+    def _fixed_plan(self, text: str, language: str, agent_name: str) -> InteractionPlan | None:
+        return build_fixed_intent_plan(text, language=language, agent_name=agent_name)
+
     def _process_task(self, task_id: str) -> None:
         started = time.monotonic()
         with self._lock:
@@ -965,8 +1038,35 @@ class AgentService:
                                 and generation == task.generation == self._generation
                                 and not self._shutdown.is_set())
 
+            utterance = task.original_text + "\n" + normalized_text
+            visual_action = bool(_VISUAL_ACTION.search(utterance))
+            visual_question = visual_action or bool(_VISUAL_QUESTION.search(utterance))
+            if scene.get("simulation") and re.search(
+                    r"头发|发型|发色|刘海|衣服|穿着|上衣|眼镜|帽子|长相|脸上|什么颜色|什么样子|什么手势|几根手指",
+                    utterance):
+                visual_question = True
+
+            def contact_refusal():
+                return _say(language, "我不能用夹爪抓人，请让手离开夹爪。可以隔空挥手。",
+                            "I can't grip a person. Keep hands clear of the gripper. We can wave instead.")
+
+            local_view = None
+
             def local_candidate():
-                candidate = build_fixed_intent_plan(normalized_text, language=language, agent_name=agent_name)
+                nonlocal local_view
+                if _CONTACT.search(utterance) and not task.emergency_stop:
+                    return contact_refusal()
+                local_view = self._local_view_plan(task, scene)
+                if local_view is not None:
+                    return local_view
+                if visual_question and scene_provider is not None and (
+                        not scene or scene.get("vision_authorized") is False
+                        or scene.get("camera_ready") is False or not self.agentic_model_available()):
+                    return _no_image(scene, language)
+                if visual_question and scene.get("simulation") and not visual_action:
+                    # Appearance questions need the current picture, even with a greeting prefix.
+                    return None
+                candidate = self._fixed_plan(normalized_text, language, agent_name)
                 if pending_context and not (candidate and len(candidate.actions) == 1
                                             and candidate.actions[0].name == "return_to_neutral"):
                     return None
@@ -1000,7 +1100,37 @@ class AgentService:
             def validate(candidate):
                 # Re-parse both local and cloud candidates at the shared boundary.
                 try:
-                    return parse_interaction_plan(plan_to_dict(candidate))
+                    plan = parse_interaction_plan(plan_to_dict(candidate))
+                    names = {action.name for action in plan.actions}
+                    if (scene.get("simulation") and "start_human_follow" in names
+                            and (candidate is not local_view or len(plan.actions) != 1)):
+                        return _say(language, "请单独说“开启人体跟随”或“开启手部跟随”，确认后只控制虚拟机械臂。",
+                                    "Say start human follow or follow my hand to confirm virtual tracking.")
+                    if task.emergency_stop or names == {"stop_human_follow"}:
+                        return plan
+                    if _CONTACT.search(utterance) or _CONTACT.search(plan.reply):
+                        return contact_refusal()
+                    if "start_human_follow" in names and scene.get("neutral_ready") is False:
+                        return _say(language, "还没有中立姿势，请先在人体跟随页点击“采集中立姿势”。当前模式保持不变。",
+                                    "Collect a neutral pose in Human Follow first. The current mode is unchanged.")
+                    if local_view is not None and candidate is local_view:
+                        return plan
+                    if not task.image_attached and (visual_question or _SIGHT_CLAIM.search(plan.reply)):
+                        return _no_image(scene, language)
+                    if visual_question and plan.actions:
+                        # Asking about an image alone never authorizes motion.
+                        if not visual_action:
+                            return InteractionPlan(PLAN_VERSION, plan.reply, (), False)
+                        if not names <= {"perform_gesture", "perform_response_gesture", "perform_social_skill"}:
+                            return _say(language, "看图互动只支持非接触的姿态回应。请试试让我点头或挥手。",
+                                        "For visual interaction, ask for a nod or wave.")
+                        if not task.visual_action_session or not self._visual_action_ready(task):
+                            return _say(language, "画面、距离或连接状态不满足动作条件，这次我先不动。",
+                                        "The scene, distance or connection isn't ready for this gesture.")
+                    if plan.actions and scene.get("robot_connected") is False:
+                        return _say(language, "机械臂还没连接，请先点击“连接机械臂”。",
+                                    "Connect the robot arm first.")
+                    return plan
                 except Exception as exc:
                     trace_event(LOGGER, "agent.plan_rejected", task_id=task_id, generation=generation,
                                 reason_code="invalid_plan", error_type=type(exc).__name__)
@@ -1012,12 +1142,13 @@ class AgentService:
                 except Exception as exc:
                     # Providers may echo prompts/images in any error body. Keep
                     # status/type only; do not pass arbitrary exception text to logs.
-                    import re
                     status = re.match(r"Model API returned HTTP ([45][0-9]{2})(?:\b|:)", str(exc))
                     trace_event(LOGGER, "agent.model_failed", task_id=task_id, generation=generation,
                                 http_status=int(status[1]) if status else None, error_type=type(exc).__name__)
                     if str(exc) == "这句话需要云端模型，请先在 Agent 设置中填写 API Key。":
                         raise RuntimeError(str(exc)) from None
+                    if task.image_attached and status and status[1] in {"400", "413", "415", "422"}:
+                        raise RuntimeError(f"模型未接受带图请求（HTTP {status[1]}），请检查模型是否支持图片和工具调用。") from None
                     if status:
                         raise RuntimeError(f"模型规划失败（HTTP {status[1]}），请检查 Agent 设置后重试。") from None
                     raise RuntimeError("模型规划失败，请检查模型服务后重试。") from None
@@ -1112,14 +1243,33 @@ class AgentService:
             if extras.get("frame_jpeg") is not None:
                 with self._lock:
                     # 关闭视觉授权与正在取得画面的请求交错时，也不能漏发取消。
-                    if visual_generation != self._visual_generation:
+                    if visual_generation != self._visual_generation or self._settings is not settings:
                         extras.pop("frame_jpeg", None)
                     else:
                         self._visual_clients.add(client)
+            task.image_attached = extras.get("frame_jpeg") is not None
+            if task.image_attached and _VISUAL_ACTION.search(task.original_text + "\n" + task.normalized_text):
+                observed = extras.get("robot_context") or {}
+                if observed.get("camera_ready") and observed.get("camera_session") is not None:
+                    task.visual_action_session = (visual_generation, observed["camera_session"],
+                                                  observed.get("companion_session"), observed.get("target_id"))
             trace_event(LOGGER, "agent.model_started", task_id=task.task_id, generation=task.generation,
                         visual=extras.get("frame_jpeg") is not None, scene_present=bool(extras.get("robot_context")))
+            prompt = build_system_prompt(settings.agent_name, task.language)
+            if (extras.get("robot_context") or {}).get("simulation") is True:
+                prompt += ("\n本轮为 MuJoCo 仿真对话。所有动作只作用于虚拟 SO-101，"
+                           "robot_connected 表示虚拟执行器就绪，关节角度为模型角度。"
+                           "可以用虚拟动作回应，不调用跟随、连接或校准，不声称驱动真机。"
+                           "本机仿真支持“开启人体跟随”（固定底座和肩部）和“开启手部跟随”（虚拟底座可转动）。"
+                           "用户问能否跟手时说明上述本地指令，须经确认。状态见 simulation_follow。"
+                           "若本轮附图，它是用户选择的真实相机拍摄的当前场景，不是虚拟机械臂渲染图。"
+                           "face_visible、body_visible、arm_visible、hand_visible 和 hand_raised 是本机检测，"
+                           "不要求全身入镜。区分画面里的人与虚拟关节。"
+                           "本轮有图片时请直接依据本轮原图回答发型、发色、衣着等视觉问题，"
+                           "忽略历史对话中关于相机是否连接或有没有附图的结论。"
+                           "看不清的部分直说，不要根据关键点、聊天记录或猜测补全。")
             plan = client.request_plan(
-                system_prompt=build_system_prompt(settings.agent_name, task.language),
+                system_prompt=prompt,
                 original_text=task.original_text,
                 normalized_text=task.normalized_text,
                 **({"conversation_context": interruption} if interruption else {}),
@@ -1140,6 +1290,19 @@ class AgentService:
                 task.task_id, time.monotonic() - request_started, task.cancelled, bool(interruption),
             )
 
+    def _visual_action_ready(self, task: AgentTask) -> bool:
+        """A delayed picture-based gesture needs the same live scene, including after TTS."""
+        with self._lock:
+            provider = self._decision_scene_provider
+        scene = provider() if provider else {}
+        with self._lock:
+            current = (self._visual_generation, scene.get("camera_session"),
+                       scene.get("companion_session"), scene.get("target_id"))
+        return bool(task.visual_action_session == current and scene.get("vision_authorized")
+                    and scene.get("camera_ready") and scene.get("robot_connected")
+                    and scene.get("proximity") in {"SAFE", "SLOW"}
+                    and (scene.get("face_visible") or scene.get("hand_visible")))
+
     def _dispatch(self, task_id: str, plan: InteractionPlan) -> None:
         with self._dispatch_gate:
             with self._lock:
@@ -1154,6 +1317,8 @@ class AgentService:
                 generation = task.generation
             dispatched_at = time.monotonic()
             try:
+                if plan.actions and task.visual_action_session and not self._visual_action_ready(task):
+                    raise RuntimeError("画面、目标或视觉授权已变化，已取消本次看图动作。")
                 result = self._plan_callback(plan, context) if plan.actions else None
             except Exception as exc:
                 self._finish_failed(task_id, f"Local plan dispatch failed: {exc}")

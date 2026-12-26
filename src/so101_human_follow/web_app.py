@@ -11,6 +11,7 @@ import secrets
 import sys
 import threading
 import time
+import unicodedata
 import webbrowser
 from contextlib import nullcontext
 from dataclasses import replace
@@ -32,6 +33,7 @@ from .config import load_config
 from .gaze_storage import gaze_state_path
 from .speech_normalizer import normalize_speech
 from .simulation import ActionLibrary, DeletedActionError, create_simulation_blueprint
+from .sim_chat import SimulationChat
 from .speech_synthesis import (
     SpeechBusyError,
     SpeechSynthesisError,
@@ -156,9 +158,27 @@ def create_app(
                 client_id=operator,
             )
 
+        motion_actions, source_indices = expand_actions(plan, context.get("resume_motion") or {})
+        if not motion_actions:
+            return {"ok": True, "message": "Reply only; no robot action requested."}
+        LOGGER.info("agent semantic plan queued | actions=%s", [item["name"] for item in motion_actions])
+        return engine.submit(
+            "agent_plan_start",
+            {
+                "actions": motion_actions,
+                "speech_duration_s": context.get("speech_duration_s"),
+                "media_duration_s": context.get("media_duration_s"),
+                "playback_rate": context.get("playback_rate", 1.0),
+                "semantic_actions": [{"name": action.name, "arguments": dict(action.arguments)} for action in plan.actions],
+                "source_indices": source_indices,
+            },
+            client_id=operator,
+        )
+
+    def expand_actions(plan: InteractionPlan, resume: dict):
+        """Shared semantic translation only. Each destination owns its executor."""
         motion_actions: list[dict[str, object]] = []
         source_indices: list[int] = []
-        resume = context.get("resume_motion") or {}
         resume_used = False
         def signature(value):
             return {"name": value.get("name"), "arguments": {key: item for key, item in value.get("arguments", {}).items() if key != "speed"}}
@@ -252,24 +272,7 @@ def create_app(
 
         if len(motion_actions) > MAX_LOCAL_AGENT_ACTIONS:
             raise ControlError("The Agent motion plan is too long; please split the request.")
-        if not motion_actions:
-            return {"ok": True, "message": "Reply only; no robot action requested."}
-        LOGGER.info(
-            "agent semantic plan queued | actions=%s",
-            [item["name"] for item in motion_actions],
-        )
-        return engine.submit(
-            "agent_plan_start",
-            {
-                "actions": motion_actions,
-                "speech_duration_s": context.get("speech_duration_s"),
-                "media_duration_s": context.get("media_duration_s"),
-                "playback_rate": context.get("playback_rate", 1.0),
-                "semantic_actions": [{"name": action.name, "arguments": dict(action.arguments)} for action in plan.actions],
-                "source_indices": source_indices,
-            },
-            client_id=operator,
-        )
+        return motion_actions, source_indices
 
     def engine_stop(reason: str) -> dict[str, object]:
         LOGGER.warning("agent stop requested | reason=%s", reason)
@@ -299,6 +302,7 @@ def create_app(
     if hasattr(engine, "_user_interaction_pending") and hasattr(agent_service, "interaction_pending"):
         engine._user_interaction_pending = agent_service.interaction_pending
     # Construction is side-effect free: main() starts the worker explicitly.
+    model_settings_lock = threading.RLock()
     agentic_runtime = None
     if hasattr(engine, "agentic_observation") and hasattr(engine, "apply_agentic_behavior"):
         agentic_runtime = AgenticRuntime(
@@ -343,6 +347,12 @@ def create_app(
     app.register_blueprint(simulation_blueprint)
     app.extensions["so101_simulation"] = simulation_service
     app.extensions["so101_action_library"] = action_library
+    # The chat simulation never receives an engine, a serial adapter or a hardware callback.
+    sim_chat = SimulationChat(simulation_service.model_path, action_library, engine.config,
+                              expand_actions, getattr(agent_service, "settings_snapshot", lambda: None),
+                              memory_path=action_directory.parent / "memory" / "companion.json")
+    app.register_blueprint(sim_chat.blueprint(client_id))
+    app.extensions["so101_sim_chat"] = sim_chat
     agent_request_gate = threading.RLock()
     client_sequences: dict[str, int] = {}
     reserved_sequences: dict[str, int] = {}
@@ -505,6 +515,76 @@ def create_app(
         client_id()
         return jsonify(engine.companion_status())
 
+    # Keep names and templates out of the shared robot status, Agent context,
+    # and diagnostics. A read or edit must never claim or renew the lease.
+    def vision_operator():
+        operator = client_id()
+        if not engine.has_lease(operator):
+            abort(409, "请在持有控制权的页面管理本机人物。")
+        return operator
+
+    def vision_response(operation, operator, *args):
+        try:
+            data = operation(operator, *args)
+            if not engine.has_lease(operator):
+                return jsonify(ok=False, error="本页控制权已失效。"), 409
+            # Deliberate allow-list, even if the engine adds internal fields.
+            public = {key: data.get(key) for key in (
+                "available", "reason", "camera_ready", "can_edit", "name",
+                "face_visible", "body_visible", "hand_visible", "visible_joints", "capture_token",
+            )}
+            public["people"] = [
+                {key: person[key] for key in ("id", "name", "samples", "preferred")}
+                for person in data.get("people", ())
+            ]
+            return jsonify(ok=True, **public)
+        except ControlError as exc:
+            # The engine supplies a user-facing explanation. Never log it.
+            return jsonify(ok=False, error=str(exc)), 409
+        except Exception:
+            LOGGER.warning("local vision operation failed | endpoint=%s", request.endpoint)
+            return jsonify(ok=False, error="人物管理暂不可用，请检查本机模型和存储。"), 503
+
+    @app.get("/api/vision/status")
+    def vision_status():
+        operator = vision_operator()
+        return vision_response(engine.vision_status, operator)
+
+    @app.post("/api/vision/enroll")
+    def enroll_face():
+        operator = vision_operator()
+        payload = request.get_json(silent=True)
+        if (not isinstance(payload, dict) or set(payload) != {"name", "consent", "capture_token"}
+                or payload.get("consent") is not True):
+            abort(400, "录入前需要本人明确同意在本机保存人脸特征。")
+        capture_token = payload["capture_token"]
+        if (not isinstance(capture_token, str) or not capture_token.strip()
+                or len(capture_token) > 256):
+            abort(400, "请等待一张稳定人脸，再重新确认录入。")
+        name = payload.get("name")
+        if not isinstance(name, str):
+            abort(400, "请填写姓名。")
+        name = unicodedata.normalize("NFKC", name).strip()
+        if not re.fullmatch(r"[\w .·-]{1,32}", name) or not any(c.isalnum() for c in name):
+            abort(400, "姓名最多 32 个字，可用文字、数字、空格和 . · - _。")
+        # The engine takes one fresh image from the operator's own preview.
+        # It also checks the current motion state at the actual edit boundary.
+        return vision_response(engine.enroll_face, operator, name, capture_token)
+
+    @app.post("/api/vision/delete")
+    @app.post("/api/vision/prefer")
+    def change_local_person():
+        operator = vision_operator()
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"person_id"}:
+            abort(400, "请选择已录入的人物。")
+        person_id = payload["person_id"]
+        prefer = request.path == "/api/vision/prefer"
+        if not (prefer and person_id is None) and (
+                not isinstance(person_id, str) or not re.fullmatch("[0-9a-f]{32}", person_id)):
+            abort(400, "人物编号无效。")
+        return vision_response(engine.prefer_face if prefer else engine.delete_face, operator, person_id)
+
     def public_agentic_status():
         raw = agentic_runtime.status() if agentic_runtime is not None else {}
         settings = agent_service.public_settings()
@@ -520,7 +600,12 @@ def create_app(
         destination = f"{parsed.scheme}://{host}{port}{parsed.path}" if host else ""
         decision = raw.get("last_decision") or {}
         observed = decision.get("observed_at")
+        # Passive status only. Do not request a frame, acquire a lease or poll serial.
+        scene = agentic_runtime.scene_for_decision() if hasattr(agentic_runtime, "scene_for_decision") else {}
         return {
+            "camera_ready": bool(scene.get("camera_ready")),
+            "joint_ranges": scene.get("joint_ranges", {}),
+            "robot_connected": bool(scene.get("robot_connected")),
             "ok": True, "enabled": bool(raw.get("enabled", False)),
             "vision_enabled": bool(raw.get("vision_enabled", False)),
             "backend": "langgraph" if raw.get("graph_backend") == "langgraph" else "local",
@@ -528,6 +613,7 @@ def create_app(
             "behavior": decision.get("behavior"), "decision_id": decision.get("decision_id"),
             "model_configured": bool(settings.get("configured", False)),
             "model_service": destination,
+            "model_name": settings.get("model") or "",
             "last_decision_age_s": (max(0.0, time.monotonic() - observed)
                                     if isinstance(observed, (float, int)) else None),
             "running": bool(raw.get("running", False)),
@@ -543,6 +629,10 @@ def create_app(
     @app.post("/api/agentic/settings")
     def update_agentic_settings():
         require_operator()
+        with model_settings_lock:
+            return apply_agentic_settings()
+
+    def apply_agentic_settings():
         payload = request.get_json(silent=True)
         if (not isinstance(payload, dict) or set(payload) != {"enabled", "vision_enabled"}
                 or any(type(payload[k]) is not bool for k in ("enabled", "vision_enabled"))):
@@ -552,6 +642,8 @@ def create_app(
         if payload["vision_enabled"] and (not payload["enabled"]
                 or not agent_service.public_settings().get("configured", False)):
             abort(400, "请先配置模型服务并开启情境决策，再授权云端视觉。")
+        if not payload["vision_enabled"]:
+            sim_chat.camera.authorize(None, False, None)
         agentic_runtime.configure(**payload)
         if hasattr(engine, "clear_agentic_behavior"):
             engine.clear_agentic_behavior()
@@ -834,10 +926,22 @@ def create_app(
     @app.post("/api/agent/settings")
     def save_agent_settings():
         require_operator()
+        with model_settings_lock:
+            return apply_model_settings()
+
+    def apply_model_settings():
         payload = request.get_json(silent=True) or {}
-        # Settings may change model destination. Explicitly revoke image consent
-        # and invalidate in-flight scene decisions before changing that service.
-        if agentic_runtime is not None:
+        if not isinstance(payload, dict):
+            abort(400, "模型配置格式不正确。")
+        previous = agent_service.public_settings()
+        # Authorization belongs to one endpoint, model and credential.
+        # Editing voice, language or display name leaves that binding intact.
+        changed = ("api_key" in payload or not previous.get("configured")
+                   or str(payload.get("base_url", "")).strip().rstrip("/") != str(previous.get("base_url", "")).rstrip("/")
+                   or str(payload.get("model", "")).strip() != previous.get("model"))
+        if changed:
+            sim_chat.camera.authorize(None, False, None)
+        if changed and agentic_runtime is not None:
             agentic_runtime.configure(enabled=bool(agentic_runtime.status()["enabled"]), vision_enabled=False)
         if hasattr(engine, "clear_agentic_behavior"):
             engine.clear_agentic_behavior()
@@ -1312,6 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopping local control panel...")
     finally:
+        app.extensions["so101_sim_chat"].shutdown()
         app.extensions["so101_simulation"].shutdown()
         app.extensions["so101_speech_synthesizer"].cancel_current()
         if runtime is not None:

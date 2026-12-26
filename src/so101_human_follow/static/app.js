@@ -184,6 +184,12 @@
     const labels = {
       ok: "姿态正常",
       "no person": "未检测到人",
+      "face verified; no body channels": "人脸已确认，暂无肢体控制信号",
+      "face detected; confirming": "检测到人脸，正在复核",
+      "body detected; searching for face": "检测到人体，等待可靠人脸和距离信息",
+      "hand detected; no reliable control channel": "看到手，等待可靠手势",
+      "vision channels unavailable": "视觉检测暂不可用",
+      "ambiguous faces": "人脸目标待确认",
       "multiple people": "检测到多人",
       "arm landmarks unreliable": "手臂关键点不可靠",
       "no hand": "未检测到目标手",
@@ -1990,4 +1996,5 @@
 
   pollStatus();
   window.setInterval(pollStatus, POLL_INTERVAL_MS);
+  window.so101CreateVisionPanel?.(api, cancelCompanionAutoStart);
 })();

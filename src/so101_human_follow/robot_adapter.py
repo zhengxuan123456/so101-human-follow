@@ -421,6 +421,22 @@ class SO101RobotAdapter:
                           diagnostic_error="; ".join(diagnostic_errors) if diagnostic_errors else None)
         return result
 
+    def relative_degree_scales(self) -> dict[str, float]:
+        """Only after normalized_joint_limits verified this connection. No bus I/O."""
+        bus = self.robot.bus
+        scales = {}
+        for joint in ALL_JOINTS:
+            name = joint.removesuffix(".pos")
+            motor = bus.motors[name]
+            if name == "gripper" or motor.norm_mode.name != "RANGE_M100_100":
+                continue
+            resolution = getattr(bus, "model_resolution_table", {}).get(getattr(motor, "model", None))
+            cal = bus.calibration[name]
+            span = int(cal.range_max) - int(cal.range_min)
+            if isinstance(resolution, int) and 0 < span <= resolution - 1:
+                scales[joint] = span * 360.0 / ((resolution - 1) * 200.0)
+        return scales
+
     def normalized_joint_limits(self) -> dict[str, tuple[float, float]]:
         """Read calibrated bus normalization bounds, without any serial I/O.
 

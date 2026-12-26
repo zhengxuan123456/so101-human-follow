@@ -1116,14 +1116,20 @@ def build_agent_motion_plan(
             low, high = limits["wrist_roll.pos"]
             amplitude_scale = _number(arguments, "amplitude", 1.0, 0.25, 1.0)
             amplitude = min(WRIST_WAVE_MAX_AMPLITUDE, (high - low) * 0.18) * amplitude_scale
+            # Shorten each stroke independently using the measured origin.
+            # At the margin only wave inward, without forcing a new origin.
+            origin = original["wrist_roll.pos"]
+            inner_low, inner_high = _inner_limits("wrist_roll.pos", limits)
+            left = min(amplitude, max(0.0, origin - inner_low))
+            right = min(amplitude, max(0.0, inner_high - origin))
             for index in range(count):
                 add(
                     f"{name} left {index + 1}/{count}",
-                    {**left_companions, "wrist_roll.pos": original["wrist_roll.pos"] - amplitude},
+                    {**left_companions, "wrist_roll.pos": origin - left},
                 )
                 add(
                     f"{name} right {index + 1}/{count}",
-                    {**right_companions, "wrist_roll.pos": original["wrist_roll.pos"] + amplitude},
+                    {**right_companions, "wrist_roll.pos": origin + right},
                     completed_cycles=index + 1,
                 )
             add(f"{name} restore", return_targets, completed_cycles=count)

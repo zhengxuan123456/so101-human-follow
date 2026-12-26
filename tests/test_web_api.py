@@ -394,7 +394,9 @@ class WebEngineSnapshotTest(unittest.TestCase):
                 positions = dict(engine._initial)
                 goals = []
 
-                def send_targets(action, active_joints, fixed):
+                def send_targets(action, active_joints, fixed, *, before_write=None, **_guards):
+                    if before_write is not None and not before_write(dict(positions)):
+                        return dict(positions), dict(positions)
                     goals.append(dict(action))
                     return dict(action), dict(positions)
 

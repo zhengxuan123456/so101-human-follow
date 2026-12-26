@@ -1505,9 +1505,11 @@ class GazeIntegrationTest(unittest.TestCase):
     def test_agent_excluded_pitch_never_receives_fixed_active_or_hold_goals(self):
         self.engine.config = replace(self.config, robot=replace(self.config.robot, agent_excluded_joints=(PITCH,)))
 
-        def send(targets, active, fixed):
+        def send(targets, active, fixed, *, before_write=None, **_guards):
             self.assertNotIn(PITCH, active)
             self.assertNotIn(PITCH, fixed)
+            if before_write is not None and not before_write(dict(self.positions)):
+                return dict(self.positions), dict(self.positions)
             command = {joint: targets[joint] for joint in active}
             command.update(fixed)
             self.writes.append(command)

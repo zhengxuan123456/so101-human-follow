@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .agent_actions import (
     AgentKeyframe,
@@ -33,7 +33,7 @@ from .agent_actions import (
 from .camera_device import camera_index_by_name
 from .companion import CompanionMotion, CompanionRangeError, companion_hand_openness, head_target
 from .companion_skills import CompanionSkillSelector
-from .config import ALL_JOINTS, CONTROLLED_JOINTS, FIXED_JOINTS, AppConfig
+from .config import ALL_JOINTS, CONTROLLED_JOINTS, FIXED_JOINTS, AppConfig, PoseSettings
 from .gaze_controller import (
     GAZE_CALIBRATION_COMMAND_LEAD, GAZE_CALIBRATION_FEEDBACK_LIMIT,
     GazeCalibration, GazeCalibrator, ImageGazeController, horizontal_command_lead,
@@ -49,6 +49,10 @@ from .pose_detector import (
     annotate_frame,
     orient_camera_frame,
 )
+from .perception.observation import Detector, FrameObservation, RobotSample, pair_feedback
+from .perception.pipeline import VisionPipeline
+from .perception.runtime import LocalNames, LocalPeople
+from .perception.fusion import JOINT_NAMES
 from .pose_math import PoseFeatures
 from .robot_adapter import CalibrationRangeError, SO101CalibrationSession, SO101RobotAdapter, preview_initial_positions
 from .safe_range import (
@@ -161,6 +165,7 @@ class ControlEngine:
         lease_timeout_s: float = 2.0,
         profile_path: str | Path | None = None,
         gaze_path: str | Path | None = None,
+        detector_factory: Callable[[PoseSettings], Detector] | None = None,
     ):
         self.config = config
         self.robot_allowed = robot_allowed
@@ -181,6 +186,12 @@ class ControlEngine:
         self._camera_owner: str | None = None
         self._camera_name: str | None = None
         self._camera_session = 0
+        self._detector_factory = detector_factory
+        self._vision_subject = 0
+        self._people = LocalPeople(Path(config.pose.model_path).parent)
+        self._vision_frame: FrameObservation | None = None
+        self._vision_feedback: deque[RobotSample] = deque(maxlen=16)
+        self._local_names = LocalNames()
         self._epoch = 0
 
         self._preview_state = "STOPPED"
@@ -390,7 +401,10 @@ class ControlEngine:
         self._neutral_last_features: PoseFeatures | None = None
         self._neutral_collection_error: str | None = None
 
-        self._latest_jpeg: bytes | None = None
+        self._preview_jpeg: bytes | None = None
+        self._latest_jpeg: bytes | None = None  # Clean JPEG cache for one capture.
+        self._degree_scales: dict[str, float] = {}
+        self._idle_feedback_due = 0.0
         self._frame_revision = 0
         self._last_frame_time: float | None = None
         if self._gaze_path is not None and self._gaze_path.is_file():
@@ -813,7 +827,9 @@ class ControlEngine:
                 "message": self._message,
                 "error": self._error,
                 "pose_reason": self._detection.reason,
-                "people_count": self._detection.people_count,
+                "people_count": self._detection.scene_count,
+                "pose_count": self._detection.people_count,
+                "vision_unavailable": list(self._detection.failed_channels),
                 "pose_valid": self._latest_features is not None and pose_fresh,
                 "valid_channels": valid_channels,
                 "feature_values": feature_values,
@@ -1000,6 +1016,101 @@ class ControlEngine:
                 "frame_revision": self._frame_revision,
             }
 
+    def _vision_editable_locked(self):
+        return not (self._armed or self._companion_client or self._teach.active
+                    or self._gaze_client or self._base_calibration or self._range_state != "IDLE"
+                    or self._collecting_neutral or self._body_recovery or self._agent_plan
+                    or self._agent_hold_pending or self._release_pending)
+
+    def _owned_frame_locked(self, client_id: str, now: float) -> FrameObservation | None:
+        frame = self._vision_frame
+        if (frame is None or self._preview_state != "RUNNING" or self._camera_owner != client_id
+                or not self._lease_valid_locked(client_id, now) or not frame.fresh(now, self._camera_session)):
+            return None
+        return frame
+
+    def local_observation(self, client_id: str, *, with_image=False) -> tuple[FrameObservation, RobotSample | None] | None:
+        """本机 Python 消费接口，不是网页路由。仅显式请求时提供原图副本。"""
+        with self._lock:
+            frame = self._owned_frame_locked(client_id, time.monotonic())
+            if frame is None or frame.image_bgr is None:
+                return None
+            sample = pair_feedback(frame, self._vision_feedback)
+        return replace(frame, image_bgr=frame.image_bgr.copy() if with_image else None), sample
+
+    def _enrollment_token_locked(self, frame):
+        if frame is None or not self._vision_editable_locked():
+            return None
+        d = frame.detection
+        if (d.head_source != "face" or not d.head_verified or not d.head_track_id or not d.head_box
+                or len(d.face_boxes) != 1 or d.scene_count != 1 or d.reason == "person changed"):
+            return None
+        return f"{frame.camera_session}:{d.head_track_id}:{self._vision_subject}:{self._people.generation}"
+
+    def vision_status(self, client_id: str):
+        # 人名仅经独立的本机控制页接口返回，通用状态、视频叠字和云端场景不含姓名。
+        if not self.has_lease(client_id):
+            raise ControlError("请先取得本页控制权。")
+        generation = self._people.generation
+        gallery = self._people.status()
+        with self._lock:
+            now = time.monotonic()
+            if not self._lease_valid_locked(client_id, now):
+                raise ControlError("本页控制权已过期。")
+            if generation != self._people.generation:
+                raise ControlError("人物库已更新，请重试。")
+            frame = self._owned_frame_locked(client_id, now)
+            detection = frame.detection if frame else None
+            names = self._local_names.current(now, self._people.generation) if frame else ()
+            preferred = [f for f in names if f.preferred]
+            named = preferred[0] if len(preferred) == 1 else (
+                names[0] if len(names) == 1 and detection.scene_count == 1 else None)
+            return {**gallery, "camera_ready": frame is not None, "can_edit": self._vision_editable_locked(),
+                    "capture_token": self._enrollment_token_locked(frame),
+                    "name": named.name if named else None,
+                    "face_visible": bool(detection and detection.has_face),
+                    "body_visible": bool(detection and (detection.people_count or detection.body_boxes)),
+                    "visible_joints": [JOINT_NAMES[i] for i in detection.visible_joints] if detection else [],
+                    "hand_visible": bool(detection and detection.hand_landmarks)}
+
+    def _edit_people(self, client_id: str, action: str, value, capture_token=None):
+        with self._lock:
+            session = self._camera_session
+            frame = self._owned_frame_locked(client_id, time.monotonic()) if action == "enroll" else None
+
+        def validate():
+            with self._lock:
+                now = time.monotonic()
+                if not self._lease_valid_locked(client_id, now):
+                    raise ControlError("请先取得本页控制权。")
+                if not self._vision_editable_locked():
+                    raise ControlError("请先暂停陪伴、跟随、标定和动作，再管理人物。")
+                if action != "enroll":
+                    return
+                current = self._owned_frame_locked(client_id, now)
+                if (not frame or frame.image_bgr is None or not current or session != self._camera_session
+                        or not frame.fresh(now, session) or not frame.detection.head_track_id
+                        or not capture_token or capture_token != self._enrollment_token_locked(current)
+                        or capture_token != self._enrollment_token_locked(frame)):
+                    raise ControlError("请连接相机，保持一张清晰、稳定的人脸入镜后再录入。")
+
+        validate()
+        try:
+            # 模型与数据库操作不持有控制锁，等待期间相机可能变化，取样前再次校验。
+            self._people.change(action, value, frame, validate=validate)
+        except ValueError as exc:
+            raise ControlError(str(exc)) from None
+        return self.vision_status(client_id)
+
+    def enroll_face(self, client_id: str, name: str, capture_token: str):
+        return self._edit_people(client_id, "enroll", name, capture_token)
+
+    def delete_face(self, client_id: str, person_id: str):
+        return self._edit_people(client_id, "delete", person_id)
+
+    def prefer_face(self, client_id: str, person_id: str | None):
+        return self._edit_people(client_id, "prefer", person_id)
+
     def camera_frames(self) -> Iterator[bytes]:
         with self._lock:
             session = self._camera_session
@@ -1011,7 +1122,7 @@ class ControlEngine:
                     and self._preview_state in {"STARTING", "RUNNING"}
                     and not self._shutdown.is_set()
                 ):
-                    jpeg = self._latest_jpeg
+                    jpeg = self._preview_jpeg
                     if jpeg is not None and self._frame_revision > revision:
                         revision = self._frame_revision
                         break
@@ -2083,7 +2194,7 @@ class ControlEngine:
 
     def _stop_companion_motion_locked(self, *, reset: bool = False) -> None:
         # A priority/safety pause cancels prior goals, but never clears a fault latch.
-        self._body_feedback = self._body_monitor.update(time.monotonic(), {}, {}, active=False)
+        self._refresh_body_feedback_locked(time.monotonic(), {}, {}, active=False)
         self._body_last_targets.clear()
         self._body_last_nominal_targets.clear()
         self._agentic_decision = None
@@ -2142,9 +2253,14 @@ class ControlEngine:
         )
 
     def _companion_body_faulted_locked(self) -> bool:
-        return bool(self._body_feedback["state"] == "stalled" or self._companion_social_fault
-                    and set(self._companion_social_fault.get("stalled_joints", ()))
+        return bool(self._agent_fault_excluded_joints_locked()
                     & {"shoulder_lift.pos", "elbow_flex.pos"})
+
+    def _refresh_body_feedback_locked(self, now, measured, targets, **kwargs) -> None:
+        latest = self._body_monitor.update(now, measured, targets, **kwargs)
+        # Pausing/handing off an unrelated channel is not motor recovery.
+        if self._body_feedback.get("state") not in {"stalled", "held", "fault", "partial_hold"}:
+            self._body_feedback = latest
 
     def _companion_status_locked(self) -> dict[str, Any]:
         camera_ready = self._companion_camera_ready_locked(time.monotonic(), self._camera_owner)
@@ -2156,7 +2272,7 @@ class ControlEngine:
             "camera_name": self.config.camera.wrist_name,
             "wrist_camera": self._wrist_camera_selected_locked(),
             "camera_ready": camera_ready,
-            "person_visible": camera_ready and (self._detection.people_count == 1 or center is not None),
+            "person_visible": camera_ready and (self._detection.scene_count > 0 or center is not None),
             "head_visible": center is not None,
             "head_center": center,
             "head_source": getattr(self._detection, "head_source", None) or ("pose_points" if center else None),
@@ -2176,6 +2292,42 @@ class ControlEngine:
                               "waiting_reason": self._companion_social_wait},
             "agentic_behavior": self._active_agentic_decision_locked(time.monotonic()),
         }
+
+    def _agent_travel_locked(self, now: float) -> dict:
+        """Describe measured headroom. Never use a commanded target as feedback."""
+        connected = bool(self._robot is not None and self._robot.connected)
+        sample = self._vision_feedback[-1] if connected and self._vision_feedback else None
+        age = now - sample.measured_at if sample else None
+        measured = dict(sample.positions) if age is not None and 0 <= age <= .5 else {}
+        limits = self.agent_joint_limits()
+        enabled = set(self._agent_enabled_joints(allow_empty=True)) if connected else set()
+        if self._armed:
+            enabled.intersection_update(self.config.mapping.controlled_joints)
+        if self._companion_autonomous:
+            limits.update(self._companion_body_limits_locked())
+        rows = {}
+        for index, joint in enumerate(ALL_JOINTS, 1):
+            low, high = limits[joint]
+            if self._companion_mechanical_limits and joint in self._companion_mechanical_limits:
+                a, b = self._companion_mechanical_limits[joint]
+                low, high = max(a, low), min(b, high)
+            row = {"id": index, "enabled": joint in enabled and low < high}
+            rows[joint] = row
+            if low >= high:
+                continue
+            row.update(min=round(low, 3), max=round(high, 3))
+            scale = self._degree_scales.get(joint)
+            if scale:
+                row.update(min_deg=round(low*scale, 2), max_deg=round(high*scale, 2))
+            pos = measured.get(joint)
+            if pos is not None and math.isfinite(pos):
+                row.update(position=round(pos, 3), in_range=low <= pos <= high)
+                if scale:
+                    row["position_deg"] = round(pos*scale, 2)
+                if row["enabled"] and row["in_range"]:
+                    row.update(to_min=round(pos-low, 3), to_max=round(high-pos, 3))
+        return {"robot_connected": connected, "feedback_age_s": age,
+                "joint_ranges": rows, "positions": measured}
 
     def agentic_observation(self, include_image: bool = False) -> dict[str, Any]:
         """Return one cached scene; no serial I/O or control-lease side effects.
@@ -2199,10 +2351,17 @@ class ControlEngine:
                 "autonomous": self._companion_autonomous,
                 "proximity": self._visual_proximity.state if fresh and ready else "UNKNOWN",
                 "head_center": center, "head_state": getattr(self._detection, "head_state", None),
-                "people_count": self._detection.people_count,
+                "camera_ready": fresh and ready,
+                "face_visible": bool(fresh and ready and self._detection.has_face),
+                "hand_visible": bool(fresh and ready and self._detection.hand_landmarks),
+                "hand_open": (self._detection.features.hand_open if fresh and ready
+                              and self._detection.features and "hand_open" in self._detection.valid_features else None),
+                "people_count": self._detection.scene_count if fresh and ready else None,
+                "neutral_ready": self._neutral is not None and not self._collecting_neutral,
+                "human_follow_active": self._armed,
                 "hand_active": bool(fresh and self._companion_hand_priority_locked(now)),
                 "user_pending": bool(self._user_interaction_pending()),
-                "positions": dict(self._range_current or {}),
+                **self._agent_travel_locked(now),
                 "body_feedback": copy.deepcopy(self._companion_social_fault or self._body_feedback),
                 "agent_motion": {"state": self._agent_motion_state, "active": self._agent_plan is not None},
                 "allow_search": self._companion_allow_search,
@@ -2211,9 +2370,42 @@ class ControlEngine:
                 "language_motion_ready": bool(ready and self._lease_valid_locked(self._companion_client, now)
                                                and self._companion_robot_available_locked(for_user=True)),
             }
-            if include_image and fresh and ready and self._latest_jpeg is not None:
+            blocked = self._agent_fault_excluded_joints_locked()
+            if blocked:
+                # A healthy-axis skill must not hide an older body fault from
+                # the decision worker. It may plan with the remaining axes.
+                if not isinstance(scene["body_feedback"], dict):
+                    scene["body_feedback"] = {}
+                if scene["body_feedback"].get("state") not in {"stalled", "held", "fault", "partial_hold"}:
+                    scene["body_feedback"]["state"] = "held"
+                scene["body_feedback"]["held_joints"] = [j for j in ALL_JOINTS if j in blocked]
+            if not (include_image and fresh and ready):
+                return scene
+            frame, owner = self._vision_frame, self._camera_owner
+            if frame is not None and (frame.captured_at != self._companion_frame_at
+                                      or not frame.fresh(now, self._camera_session)):
+                return scene
+            if self._latest_jpeg is not None:
                 scene["frame_jpeg"] = self._latest_jpeg
+                return scene
+            if frame is None or frame.image_bgr is None:
+                return scene
+
+        # Encode outside the control lock. Never use the annotated preview.
+        import cv2
+        try:
+            ok, encoded = cv2.imencode(".jpg", frame.image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 86])
+        except cv2.error:
             return scene
+        with self._lock:
+            now = time.monotonic()
+            if (ok and frame.fresh(now, self._camera_session)
+                    and self._companion_camera_ready_locked(now, owner)
+                    and self._lease_valid_locked(owner, now)):
+                scene["frame_jpeg"] = encoded.tobytes()
+                if self._vision_frame is frame:
+                    self._latest_jpeg = scene["frame_jpeg"]
+        return scene
 
     def _active_agentic_decision_locked(self, now: float) -> dict[str, Any] | None:
         decision = self._agentic_decision
@@ -2538,7 +2730,7 @@ class ControlEngine:
     def _companion_skill_block_reason_locked(self, now: float, track_id: str, client_id: str | None) -> str | None:
         if not self._companion_autonomous or self._gaze_mode_locked() != "horizontal":
             return "companion_disabled"
-        if self._body_feedback["state"] == "stalled" or self._companion_social_fault is not None:
+        if not self._agent_enabled_joints(allow_empty=True):
             return "body_feedback_hold"
         if client_id is None or self._companion_client != client_id or not self._lease_valid_locked(client_id, now):
             return "control_changed"
@@ -3204,10 +3396,21 @@ class ControlEngine:
                     state, reason = fresh_state, fresh_reason
                     center, frame_at, track_id = fresh_center, self._companion_frame_at, fresh_track
                     planned_proximity = self._visual_proximity.state
+                    self._vision_feedback.append(RobotSample(now, tuple(measured.items())))
+                    # 只改变已授权水平搜索的初始方向。人体框和历史预测不充当跟脸目标。
+                    search_high = None
+                    hint = self._detection.search_hint_x
+                    if (state == "searching" and face_only and self._companion_allow_search
+                            and self._gaze_calibration is not None and self._detection.scene_count <= 1
+                            and hint is not None and 0 <= hint <= 1 and abs(hint-.5) >= .06
+                            and planned_proximity in {"SAFE", "SLOW"}):
+                        slope = float(self._gaze_calibration.jacobian[0, 0])
+                        if math.isfinite(slope) and slope:
+                            search_high = (hint-.5) * slope < 0
                     amplitude = 0.6 if planned_proximity == "SLOW" else 1.0
                     if hand_interaction:
                         old_feedback_state = self._body_feedback["state"]
-                        self._body_feedback = self._body_monitor.update(now, measured, self._body_last_targets,
+                        self._refresh_body_feedback_locked(now, measured, self._body_last_targets,
                             nominal_targets=self._body_last_nominal_targets or None)
                         if self._body_feedback["state"] != old_feedback_state:
                             trace_event(LOGGER, "body_feedback_changed", epoch=self._epoch,
@@ -3447,6 +3650,7 @@ class ControlEngine:
                     targets = motion.step(
                         dt, face_target=None if gaze_hold else center, amplitude=amplitude, search=state == "searching",
                         search_vertical=vertical_search,
+                        **({"search_high": search_high} if search_high is not None else {}),
                         max_step=self.config.safety.max_step_per_cycle, hand_open=hand_open,
                         gaze_delta=gaze_delta,
                         **({"measured_positions": measured, "max_command_lead": _horizontal_gaze_lead(observation),
@@ -3462,6 +3666,9 @@ class ControlEngine:
                         # A disabled body pair uses the legacy hand preset;
                         # explicitly hold yaw while attention is being checked.
                         targets["shoulder_pan.pos"] = measured["shoulder_pan.pos"]
+                with self._lock:
+                    blocked = self._agent_fault_excluded_joints_locked()
+                    targets = {j: value for j, value in targets.items() if j not in blocked}
                 if not targets:
                     with self._lock:
                         self._companion_motion = motion
@@ -3490,7 +3697,7 @@ class ControlEngine:
                             self._range_current = dict(held)
                         self._companion_write_rejection = "body_pose_margin"
                         if not self._body_last_targets:
-                            self._body_feedback = self._body_monitor.update(time.monotonic(), {}, {}, active=False)
+                            self._refresh_body_feedback_locked(time.monotonic(), {}, {}, active=False)
                     LOGGER.info("companion body hold checked | cause=pose_margin accepted=%s", held is not None)
 
                 relative_limits = self.config.robot.max_relative_target
@@ -3536,6 +3743,8 @@ class ControlEngine:
                                 or self._robot is not robot or not self._lease_valid_locked(client_id, fresh_now)
                                 or not self._companion_robot_available_locked()):
                             cause, detail = "control_changed_before_write", "写入前控制权、停止请求或机械臂状态变化，已保持。"
+                        elif set(targets) & self._agent_fault_excluded_joints_locked():
+                            cause, detail = "body_feedback_hold", "本次目标包含已暂停关节，写入前已保持。"
                         elif (not hand_interaction and (fresh_state != state
                               or (fresh_center is None) != (center is None))):
                             cause, detail = "target_state_changed", "写入前人脸、距离或画面状态变化，已保持。"
@@ -3593,7 +3802,8 @@ class ControlEngine:
 
                         if face_only and (not set(targets) <= set(motion.active_joints)
                                 or "wrist_flex.pos" in targets
-                                or (not hand_only and "shoulder_pan.pos" not in targets)
+                                or (not hand_only and "shoulder_pan.pos" not in targets
+                                    and "shoulder_pan.pos" not in self._agent_fault_excluded_joints_locked())
                                 or (hand_only and not set(targets) <= {"wrist_roll.pos", "gripper.pos"})
                                 or any(abs(target - observed[joint]) > lead_limit(joint)
                                        for joint, target in targets.items())):
@@ -3636,13 +3846,17 @@ class ControlEngine:
                         _, held = self._hold_body_with_power_proof(robot, None, context=body_hold_context,
                             allowed=body_hold_joints, refresh=True)
                     if hand_hold_joints:
-                        held = robot.hold_raw_current(joints=hand_hold_joints)
-                        motion.hand_targets(0.0, measured_positions=held)
+                        with self._lock:
+                            hand_hold_joints = tuple(j for j in hand_hold_joints
+                                if j not in self._agent_fault_excluded_joints_locked())
+                        if hand_hold_joints:
+                            held = robot.hold_raw_current(joints=hand_hold_joints)
+                            motion.hand_targets(0.0, measured_positions=held)
                     with self._lock:
                         if held is not None:
                             self._range_current = dict(held)
                         if body_hold_joints and not self._body_last_targets:
-                            self._body_feedback = self._body_monitor.update(time.monotonic(), {}, {}, active=False)
+                            self._refresh_body_feedback_locked(time.monotonic(), {}, {}, active=False)
                         if hand_hold_joints:
                             self._last_action.update({joint: held[joint] for joint in hand_hold_joints})
                         self._companion_last_tick = now
@@ -3774,7 +3988,10 @@ class ControlEngine:
     def _clear_camera_tracking_locked(self, reason: str) -> None:
         if self._gaze_preparing:
             self._gaze_prepare_sample = None
-        self._latest_jpeg = None
+        self._preview_jpeg = self._latest_jpeg = None
+        self._vision_frame = None
+        self._vision_feedback.clear()
+        self._local_names = LocalNames()
         self._last_frame_time = None
         self._companion_frame_at = None
         self._companion_processed_at = None
@@ -3892,6 +4109,18 @@ class ControlEngine:
                              and command.client_id == self._gaze_client)
         if self._gaze_client is not None and name not in {"disconnect", "shutdown"} and not preparing_connect:
             raise ControlError("正在进行注视方向标定，请先取消或停止，再执行其他真机操作。")
+        if name == "arm" and self._companion_client is not None:
+            # Reject incomplete setup before disarming the current companion.
+            with self._lock:
+                if self._collecting_neutral or self._neutral is None:
+                    raise ControlError("请先在人体跟随页采集中立姿势，再启动人体跟随。当前陪伴模式已保留。")
+                if self._safe_profile is None or self._robot is None or not self._robot.connected:
+                    raise ControlError("请先连接从臂并检查安全范围。当前陪伴模式已保留。")
+                if (self._preview_state != "RUNNING" or self._latest_features is None
+                        or self._last_pose_time is None
+                        or time.monotonic() - self._last_pose_time > self.config.safety.tracking_timeout_s
+                        or self._valid_streak < self.config.safety.valid_frames_before_arm):
+                    raise ControlError("人体姿势还不稳定，请让手臂入镜后重试。当前陪伴模式已保留。")
         if (self._companion_client is not None and name in {
             "arm", "collect_neutral", "start_base_calibration", "capture_fixed",
             "start_safe_range", "teach_calibration_start", "teach_recording_start",
@@ -4269,17 +4498,65 @@ class ControlEngine:
                 raise ControlError("Invalid six-axis Agent safety limits.")
             return limits
 
-    def _agent_enabled_joints(self) -> tuple[str, ...]:
-        excluded = set(getattr(self.config.robot, "agent_excluded_joints", ()))
+    def _agent_fault_excluded_joints_locked(self) -> set[str]:
+        """Keep a local feedback latch out of every ordinary Goal write.
+
+        Shoulder/elbow phases are coupled, so losing either removes the pair.
+        Unknown fault scope cannot establish that any actuator is available.
+        Explicit body recovery has its own power/feedback checks and bypasses
+        this ordinary-motion mask; planning or completing a skill never clears it.
+        """
+        excluded: set[str] = set()
+        for feedback, latched in ((self._body_feedback, False), (self._companion_social_fault, True)):
+            if feedback is None:
+                continue
+            if not isinstance(feedback, dict):
+                return set(ALL_JOINTS)
+            if not latched and feedback.get("state") not in {"stalled", "held", "fault", "partial_hold"}:
+                continue
+            scoped: set[str] = set()
+            for key in ("held_joints", "stalled_joints"):
+                if key not in feedback:
+                    continue
+                values = feedback[key]
+                if not isinstance(values, (list, tuple)) or len(values) > len(ALL_JOINTS):
+                    return set(ALL_JOINTS)
+                for value in values:
+                    if not isinstance(value, str):
+                        return set(ALL_JOINTS)
+                    joint = value if value.endswith(".pos") else value + ".pos"
+                    if joint not in ALL_JOINTS:
+                        return set(ALL_JOINTS)
+                    scoped.add(joint)
+            if not scoped:
+                return set(ALL_JOINTS)
+            excluded.update(scoped)
+        if excluded & {"shoulder_lift.pos", "elbow_flex.pos", "wrist_flex.pos"}:
+            # A paused camera-pitch axis cannot compensate a lagging body pair.
+            excluded.update(("shoulder_lift.pos", "elbow_flex.pos"))
+        return excluded
+
+    def _agent_enabled_joints(self, *, allow_empty: bool = False) -> tuple[str, ...]:
+        excluded = (set(getattr(self.config.robot, "agent_excluded_joints", ()))
+                    | self._agent_fault_excluded_joints_locked())
         joints = tuple(joint for joint in ALL_JOINTS if joint not in excluded)
-        if not joints:
-            raise ControlError("所有语音动作关节均已停用。")
+        if not joints and not allow_empty:
+            raise ControlError("当前没有可用的动作关节，请先检查关节反馈状态。")
         return joints
+
+    def _latch_social_fault_locked(self, feedback: dict) -> None:
+        # A later failure of a healthy axis must not forget an earlier latch.
+        blocked = self._agent_fault_excluded_joints_locked()
+        self._companion_social_fault = copy.deepcopy(feedback)
+        blocked.update(self._agent_fault_excluded_joints_locked())
+        self._companion_social_fault["held_joints"] = [j for j in ALL_JOINTS if j in blocked]
 
     def _hold_agent_positions(self) -> dict[str, float]:
         if not hasattr(self._robot, "hold_current"):
             return self._robot.read_positions()
-        joints = self._agent_enabled_joints()
+        joints = self._agent_enabled_joints(allow_empty=True)
+        if not joints:
+            return self._robot.read_positions()
         return (self._robot.hold_current() if joints == tuple(ALL_JOINTS)
                 else self._robot.hold_current(joints=joints))
 
@@ -4627,8 +4904,14 @@ class ControlEngine:
                     pet_restore_positions=pet_restore,
                     recovery_joints=self._agent_recovery_joints if recovery_requested else None,
                     excluded_joints=tuple(set(getattr(self.config.robot, "agent_excluded_joints", ()))
-                                          | set(auto_hand_axes)),
+                                          | set(auto_hand_axes) | self._agent_fault_excluded_joints_locked()),
                 )
+                blocked_joints = self._agent_fault_excluded_joints_locked()
+                if blocked_joints:
+                    trace_event(LOGGER, "agent_motion_degraded", epoch=self._epoch,
+                                blocked_joints=sorted(blocked_joints),
+                                active_joints=sorted({j for frame in plan.keyframes for j in frame.active_joints}),
+                                reason_code="local_feedback_hold")
                 plan = replace(plan, keyframes=tuple(
                     replace(frame, completed_cycles=int(actions[frame.action_index].get("_completed_cycles", frame.completed_cycles)))
                     for frame in plan.keyframes
@@ -4726,6 +5009,7 @@ class ControlEngine:
             self._agent_pending_hold_joints = None
             self._last_action = dict(current)
             self._range_current = dict(current)
+            self._vision_feedback.append(RobotSample(time.monotonic(), tuple(current.items())))
             self._controller.reset_to(current)
             self._agent_plan_client = client_id
             self._agent_plan_epoch = self._epoch
@@ -4841,8 +5125,9 @@ class ControlEngine:
                     setattr(self, attribute, value + delta)
             self._agent_frame_tick_at = now
             if not self._agent_audio_paused:
-                held = (self._robot.hold_raw_current(joints=self._agent_enabled_joints())
-                        if self._agent_social_active and hasattr(self._robot, "hold_raw_current")
+                enabled = self._agent_enabled_joints(allow_empty=True)
+                held = (self._robot.hold_raw_current(joints=enabled)
+                        if enabled and self._agent_social_active and hasattr(self._robot, "hold_raw_current")
                         else self._hold_agent_positions())
                 if set(held) != set(ALL_JOINTS) or not all(math.isfinite(float(value)) for value in held.values()):
                     raise ControlError("Invalid encoder positions while pausing audio.")
@@ -4953,7 +5238,7 @@ class ControlEngine:
         self._agent_keyframe_started_at = None
         self._agent_visual_wait_started_at = None
         self._agent_hold_pending = True
-        enabled = self._agent_enabled_joints()
+        enabled = self._agent_enabled_joints(allow_empty=True)
         if companion_skill:
             enabled = tuple(joint for joint in enabled if joint not in protected)
         if companion_skill or was_social:
@@ -4995,7 +5280,7 @@ class ControlEngine:
             if unresponsive:
                 self._social_feedback = {"state": "stalled", "reason_code": "no_encoder_response",
                                          "per_joint": {}, "stalled_joints": unresponsive}
-                self._companion_social_fault = copy.deepcopy(self._social_feedback)
+                self._latch_social_fault_locked(self._social_feedback)
                 self._cancel_agent_plan_locked("全身互动主关节未检测到实际运动，已保持，不标记为动作完成。")
                 self._agent_raw_hold_pending = True
                 self._epoch += 1
@@ -5072,14 +5357,18 @@ class ControlEngine:
                 self._agent_raw_hold_pending = False
                 hold_joints = self._agent_pending_hold_joints
                 self._agent_pending_hold_joints = None
+                enabled = set(self._agent_enabled_joints(allow_empty=True))
+                hold_joints = tuple(j for j in ALL_JOINTS if j in enabled
+                                   and (hold_joints is None or j in hold_joints))
                 robot = self._robot
                 if robot is None or not robot.connected or self._release_pending:
                     return
                 if getattr(robot, "manual_range_active", False) or getattr(robot, "fixed_positioning_active", False):
                     return
             try:
-                kwargs = {"joints": hold_joints} if hold_joints is not None else {}
-                measured = (robot.hold_raw_current(**kwargs) if raw_hold else
+                kwargs = {} if hold_joints == tuple(ALL_JOINTS) else {"joints": hold_joints}
+                measured = (robot.read_positions() if not hold_joints else
+                            robot.hold_raw_current(**kwargs) if raw_hold else
                             robot.hold_current(**kwargs) if hasattr(robot, "hold_current") else robot.read_positions())
                 with self._lock:
                     self._range_current = dict(measured)
@@ -5456,8 +5745,10 @@ class ControlEngine:
         adapter = SO101RobotAdapter(self.config.robot)
         try:
             initial = adapter.connect()
+            connected_at = time.monotonic()
             fingerprint = adapter.calibration_fingerprint()
             companion_limits = adapter.normalized_joint_limits()
+            scales = getattr(adapter, "relative_degree_scales", lambda: {})()
             controller = MotionController(initial, self.config.mapping, self.config.safety)
             profile = None
             profile_error = None
@@ -5527,6 +5818,9 @@ class ControlEngine:
             self._initial = dict(initial)
             self._connection_positions = dict(initial)
             self._companion_mechanical_limits = companion_limits
+            self._degree_scales = scales if isinstance(scales, dict) else {}
+            self._vision_feedback.clear()
+            self._vision_feedback.append(RobotSample(connected_at, tuple(initial.items())))
             self._last_action = controller.hold()
             self._calibration_fingerprint = fingerprint
             self._safe_profile = profile
@@ -6090,6 +6384,8 @@ class ControlEngine:
             self._initial = dict(preview_controller.initial)
             self._connection_positions = None
             self._companion_mechanical_limits = None
+            self._degree_scales.clear()
+            self._vision_feedback.clear()
             self._last_action = preview_controller.hold()
             self._calibration_fingerprint = None
             self._safe_profile = None
@@ -6207,6 +6503,7 @@ class ControlEngine:
             if self._stop_sequence != stop_sequence or submitted_epoch != self._epoch:
                 raise ControlError("ARM was cancelled by a STOP during position checking.")
             self._range_current = dict(measured)
+            self._vision_feedback.append(RobotSample(time.monotonic(), tuple(measured.items())))
             self._controller.reset_to(measured)
             self._motion_stop.clear()
             self._epoch += 1
@@ -6266,6 +6563,9 @@ class ControlEngine:
                     self._last_center_x = None
 
             hard_fault = detection.reason in {"person changed", "multiple people"}
+            if set(detection.failed_channels) & {"pose", "hand"}:
+                # 旧人体遥操作不能在距离通道报错的帧重新解锁。其他视觉特征仍可读。
+                valid_features = frozenset()
             if features is not None and valid_features:
                 if "center_x" in detection.valid_features:
                     self._last_center_x = features.center_x
@@ -6276,11 +6576,27 @@ class ControlEngine:
             else:
                 self._valid_streak = 0
 
+            # 单帧丢脸或多人进入也会使上一次勾选失效，即使在两次页面轮询之间。
+            if (not detection.head_verified or detection.head_source != "face"
+                    or detection.head_track_id != self._detection.head_track_id
+                    or detection.scene_count != 1 or hard_fault
+                    or (captured_at is not None and self._companion_frame_at is not None
+                        and captured_at - self._companion_frame_at > .25)):
+                self._vision_subject += 1
             self._detection = detection
             self._companion_frame_at = captured_at
             self._companion_processed_at = now
             self._latest_features = features
             self._latest_valid_features = valid_features
+            # “未看到关节”和“检测器失效”不同。异常时不能让上一帧的近距离警告消失。
+            # 本帧如果获得更强的停止证据，它始终优先。
+            if detection.failed_channels and proximity.state != "TOO_CLOSE":
+                if self._visual_proximity.state == "TOO_CLOSE":
+                    proximity = self._visual_proximity
+                elif set(detection.failed_channels) & {"pose", "hand"}:
+                    proximity = VisualProximity("UNKNOWN", "visual distance detector unavailable")
+                elif self._visual_proximity.state == "SLOW" and proximity.state == "SAFE":
+                    proximity = self._visual_proximity
             self._visual_proximity = proximity
             self._visual_proximity_time = now
             if proximity.state in {"SAFE", "SLOW"}:
@@ -6341,6 +6657,8 @@ class ControlEngine:
         visual_stop_reason = None
         if proximity.state == "TOO_CLOSE" and powered_motion_active:
             visual_stop_reason = "visual proximity TOO_CLOSE"
+        elif set(detection.failed_channels) & {"pose", "hand"} and powered_motion_active:
+            visual_stop_reason = "visual distance detector unavailable"
         elif hard_fault and not manual_servo_calibration_active:
             visual_stop_reason = detection.reason
         elif timed_out:
@@ -6449,6 +6767,13 @@ class ControlEngine:
                 or self._armed
             ):
                 cancel_reason = "robot state no longer permits Agent motion"
+            elif any(set(frame.active_joints) & self._agent_fault_excluded_joints_locked()
+                     for frame in plan.keyframes[self._agent_plan_index:]):
+                cancel_reason = "动作所需关节已暂停，旧计划已取消，等待可用关节的新计划。"
+                companion_target_changed = True
+                trace_event(LOGGER, "agent_motion_joint_hold", motion_id=self._agent_plan_epoch,
+                            blocked_joints=sorted(self._agent_fault_excluded_joints_locked()),
+                            reason_code="local_feedback_hold", stage="tick")
             elif self._agent_person_too_close_locked(now):
                 cancel_reason = "人员或手部过近，交互动作已保持，不自动回位。"
                 proximity_cancelled = True
@@ -6530,14 +6855,16 @@ class ControlEngine:
                 previous = dict(self._last_action)
                 active_joints = tuple(frame.active_joints)
                 limits = self.agent_joint_limits()
+                excluded = (set(getattr(self.config.robot, "agent_excluded_joints", ()))
+                            | self._agent_fault_excluded_joints_locked())
                 fixed = {
                     joint: self._agent_hold_positions.get(joint, previous[joint])
                     for joint in ALL_JOINTS if joint not in active_joints
-                    if joint not in getattr(self.config.robot, "agent_excluded_joints", ())
+                    if joint not in excluded
                     if joint not in self._agent_companion_hand_axes
                     if limits[joint][0] <= self._agent_hold_positions.get(joint, previous[joint]) <= limits[joint][1]
                 }
-                if set(active_joints) & set(getattr(self.config.robot, "agent_excluded_joints", ())):
+                if set(active_joints) & excluded:
                     raise ControlError("语音动作包含已停用关节，已拒绝执行。")
                 if not set(active_joints) <= AGENT_JOINTS:
                     raise RuntimeError("Agent frame requested an unsupported joint.")
@@ -6683,62 +7010,72 @@ class ControlEngine:
                     or self._armed
                     or self._motion_stop.is_set()
                 )
+                if (not cancelled and needs_write and not hasattr(robot, "send_agent_targets")
+                        and (self._agent_fault_excluded_joints_locked()
+                             or getattr(self.config.robot, "agent_excluded_joints", ()))):
+                    self._cancel_agent_plan_locked("当前接口不支持跳过暂停关节，本次动作已取消。")
+                    cancelled = True
             if cancelled:
                 return last_control_time
 
             io_started_at = time.monotonic()
             try:
                 if needs_write and hasattr(robot, "send_agent_targets"):
-                    if (self._agent_companion_skill_track is not None or self._companion_client is not None
-                            or self._agent_social_context is not None):
-                        def companion_before_write(_observed: dict[str, float]) -> bool:
-                            with self._lock:
-                                fresh_now = time.monotonic()
-                                too_close = self._agent_person_too_close_locked(fresh_now)
-                                block = (self._social_scene_block_locked(fresh_now, self._agent_plan_client, self._agent_social_context)
-                                         if self._agent_social_context is not None else None)
-                                if not block and self._agent_companion_skill_track is not None:
-                                    block = self._companion_skill_block_reason_locked(
-                                        fresh_now, self._agent_companion_skill_track, self._agent_plan_client)
-                                if (not block and (self._agent_companion_skill_track is not None
-                                        or self._agent_social_active and self._companion_client is not None
-                                        and self._companion_body_reference is not None)):
-                                    if not self._companion_pose_valid_locked(_observed):
-                                        block = "pose_margin"
-                                    elif not self._companion_capped_pose_valid_locked(_observed, planned, active_joints, fixed):
-                                        block = "capped_pose_margin"
-                                valid = bool(
-                                    self._agent_plan is plan and self._agent_plan_epoch == epoch
-                                    and not self._motion_stop.is_set()
-                                    and self._lease_valid_locked(self._agent_plan_client, fresh_now)
-                                    and not too_close
-                                    and block is None
-                                )
-                                if not valid and self._agent_plan is plan:
-                                    cause = "proximity_unsafe" if too_close else block or "control_changed"
-                                    LOGGER.info("companion skill blocked | cause=%s stage=before_write", cause)
-                                    self._cancel_agent_plan_locked(
-                                        f"{self._companion_skill_block_message(cause)}，写入前已保持，不自动回位。",
-                                        preserve_hand=not too_close,
-                                    )
-                                    self._agent_raw_hold_pending = True
-                                    self._epoch += 1
-                                return valid
-
-                        write_guards = {}
-                        if self._agent_companion_skill_track is not None:
-                            write_guards["raw_guard_joints"] = (
-                                self._companion_motion.active_joints if self._companion_motion else active_joints
-                            )
-                        actual, observed = robot.send_agent_targets(
-                            planned, active_joints, fixed, before_write=companion_before_write,
-                            verify_calibrated_raw=True, **write_guards,
-                        )
+                    def companion_before_write(_observed: dict[str, float]) -> bool:
                         with self._lock:
-                            if self._agent_plan is not plan:
-                                return last_control_time
-                    else:
-                        actual, observed = robot.send_agent_targets(planned, active_joints, fixed)
+                            fresh_now = time.monotonic()
+                            too_close = self._agent_person_too_close_locked(fresh_now)
+                            block = (self._social_scene_block_locked(fresh_now, self._agent_plan_client, self._agent_social_context)
+                                     if self._agent_social_context is not None else None)
+                            excluded = (self._agent_fault_excluded_joints_locked()
+                                        | set(getattr(self.config.robot, "agent_excluded_joints", ())))
+                            if (set(active_joints) | set(fixed)) & excluded:
+                                block = "body_feedback_hold"
+                                trace_event(LOGGER, "agent_motion_joint_hold", motion_id=epoch,
+                                            blocked_joints=sorted(excluded),
+                                            reason_code=block, stage="before_write")
+                            if not block and self._agent_companion_skill_track is not None:
+                                block = self._companion_skill_block_reason_locked(
+                                    fresh_now, self._agent_companion_skill_track, self._agent_plan_client)
+                            if (not block and (self._agent_companion_skill_track is not None
+                                    or self._agent_social_active and self._companion_client is not None
+                                    and self._companion_body_reference is not None)):
+                                if not self._companion_pose_valid_locked(_observed):
+                                    block = "pose_margin"
+                                elif not self._companion_capped_pose_valid_locked(_observed, planned, active_joints, fixed):
+                                    block = "capped_pose_margin"
+                            valid = bool(
+                                self._agent_plan is plan and self._agent_plan_epoch == epoch
+                                and not self._motion_stop.is_set()
+                                and self._lease_valid_locked(self._agent_plan_client, fresh_now)
+                                and not too_close
+                                and block is None
+                            )
+                            if not valid and self._agent_plan is plan:
+                                cause = "proximity_unsafe" if too_close else block or "control_changed"
+                                LOGGER.info("companion skill blocked | cause=%s stage=before_write", cause)
+                                self._cancel_agent_plan_locked(
+                                    f"{self._companion_skill_block_message(cause)}，写入前已保持，不自动回位。",
+                                    preserve_hand=not too_close,
+                                )
+                                self._agent_raw_hold_pending = True
+                                self._epoch += 1
+                            return valid
+
+                    write_guards = {}
+                    if self._agent_companion_skill_track is not None:
+                        write_guards["raw_guard_joints"] = tuple(
+                            j for j in (self._companion_motion.active_joints if self._companion_motion else active_joints)
+                            if j not in self._agent_fault_excluded_joints_locked())
+                    actual, observed = robot.send_agent_targets(
+                        planned, active_joints, fixed, before_write=companion_before_write,
+                        verify_calibrated_raw=bool(self._agent_companion_skill_track is not None
+                                                  or self._companion_client is not None
+                                                  or self._agent_social_context is not None), **write_guards,
+                    )
+                    with self._lock:
+                        if self._agent_plan is not plan:
+                            return last_control_time
                 elif needs_write and hasattr(robot, "send_observed"):
                     actual, observed = robot.send_observed(planned)
                 else:
@@ -6767,7 +7104,7 @@ class ControlEngine:
                             trace_event(LOGGER, "social_feedback_changed", motion_id=epoch,
                                         decision_id=self._agent_social_decision_id, **self._social_feedback)
                         if self._social_feedback["state"] == "stalled":
-                            self._companion_social_fault = copy.deepcopy(self._social_feedback)
+                            self._latch_social_fault_locked(self._social_feedback)
                             self._cancel_agent_plan_locked("全身互动舵机实测未响应，已保持，请检查负载和供电。")
                             self._agent_raw_hold_pending = True
                             self._epoch += 1
@@ -6827,6 +7164,7 @@ class ControlEngine:
                     self._last_action = actual
                     self._agent_hold_positions.update({joint: actual[joint] for joint in active_joints})
                     self._range_current = observed
+                    self._vision_feedback.append(RobotSample(io_finished_at, tuple(observed.items())))
                     self._last_send_time = now
                     self._sample_agent_feedback_locked(
                         observed, actual, active_joints, io_started_at, timing,
@@ -6898,7 +7236,7 @@ class ControlEngine:
         with self._frame_condition:
             if stop.is_set():
                 return
-            self._latest_jpeg = encoded.tobytes()
+            self._preview_jpeg = encoded.tobytes()
             self._frame_revision += 1
             self._last_frame_time = now
             self._preview_state = "RUNNING"
@@ -6907,13 +7245,14 @@ class ControlEngine:
     def _vision_loop(self, name: str, stop: threading.Event) -> None:
         """Own the capture and release it on the same thread that reads frames."""
         camera = None
-        detector = None
+        pipeline = None
         error = None
         try:
             camera = self._open_camera(name)
             if stop.is_set():
                 return
-            detector = MediaPipePoseDetector(self.config.pose)
+            build_detector = self._detector_factory or MediaPipePoseDetector
+            pipeline = VisionPipeline(build_detector(self.config.pose), self._people, self._camera_session)
             while not stop.is_set():
                 ok, frame = camera.read()
                 captured_at = time.monotonic()
@@ -6927,11 +7266,17 @@ class ControlEngine:
                     flip_horizontal=self.config.camera.flip_horizontal,
                     flip_vertical=self.config.camera.flip_vertical,
                 )
-                detection = detector.detect(frame)
+                snapshot, detection, linked = pipeline.process(frame, captured_at)
                 now = time.monotonic()
                 detection = self._update_tracking(detection, now, stop=stop, captured_at=captured_at)
-                if not stop.is_set():
-                    self._publish_frame(frame, detection, now, stop)
+                with self._lock:
+                    if stop.is_set():
+                        break
+                    self._latest_jpeg = None
+                    self._vision_frame = FrameObservation(self._camera_session, self._frame_revision+1,
+                                                          captured_at, now, detection, snapshot)
+                    self._local_names = linked
+                self._publish_frame(frame, detection, now, stop)
         except Exception as exc:
             if not stop.is_set():
                 error = str(exc)
@@ -6950,9 +7295,9 @@ class ControlEngine:
                 except Exception:
                     error = "释放相机失败，请检查设备或重新启动本地服务。"
                     LOGGER.exception("camera release failed")
-            if detector is not None:
+            if pipeline is not None:
                 try:
-                    detector.close()
+                    pipeline.close()
                 except Exception:
                     LOGGER.exception("pose detector cleanup failed")
             with self._frame_condition:
@@ -6964,6 +7309,30 @@ class ControlEngine:
                 if not error:
                     self._camera_name = None
                 self._frame_condition.notify_all()
+
+    def _poll_idle_feedback(self, now: float) -> None:
+        """Only the serial owner samples an idle, connected follower. No torque or goal writes."""
+        if now < self._idle_feedback_due:
+            return
+        self._idle_feedback_due = now + .25
+        with self._lock:
+            if (not self._lease_valid_locked(self._operator_client, now)
+                    or not self._companion_robot_available_locked(for_user=True)
+                    or self._gaze_client is not None or self._agent_hold_pending
+                    or self._body_recovery_queued or self._body_recovery_context is not None
+                    or self._companion_last_tick is not None
+                    or self._vision_feedback and now - self._vision_feedback[-1].measured_at < .18):
+                return
+            robot = self._robot
+        try:
+            measured = robot.read_positions()
+        except Exception as exc:
+            self._idle_feedback_due = time.monotonic() + 3.0
+            trace_event(LOGGER, "agent.idle_feedback_unavailable", error_type=type(exc).__name__)
+            return
+        with self._lock:
+            if robot is self._robot and robot.connected:
+                self._vision_feedback.append(RobotSample(time.monotonic(), tuple(measured.items())))
 
     def _run(self) -> None:
         last_control_time = 0.0
@@ -7002,6 +7371,7 @@ class ControlEngine:
                         valid_features=valid_features,
                     )
                 last_control_time = self._send_agent_if_due(now, last_control_time)
+                self._poll_idle_feedback(time.monotonic())
                 self._shutdown.wait(0.005)
         except Exception as exc:
             with self._lock:

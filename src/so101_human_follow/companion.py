@@ -389,6 +389,7 @@ class CompanionMotion:
         self, dt: float, *, face_target: tuple[float, float] | None,
         amplitude: float = 1.0, search: bool = False, max_step: float = math.inf,
         hand_open: float | None = None, search_vertical: bool = False,
+        search_high: bool | None = None,
         hand_roll: float | None = None,
         hand_priority_active: bool | None = None,
         expression_active: bool = True,
@@ -442,6 +443,8 @@ class CompanionMotion:
             self._body_gain = 0.0
             self.gripper_active = False
             previous_yaw = self._last_positions.get(_YAW)
+            if self._search_toward_high is None and isinstance(search_high, bool):
+                self._search_toward_high = search_high
             targets = self._search_yaw(dt, max_step)
             if paced_yaw and _YAW in targets:
                 delta = targets[_YAW] - previous_yaw

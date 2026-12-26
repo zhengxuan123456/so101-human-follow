@@ -121,6 +121,7 @@
   let agenticReadError = "";
   let agenticRevision = 0;
   let agenticSavedBaseUrl = "";
+  let savedModelName = "";
 
   function byId(id) {
     return document.getElementById(id);
@@ -388,7 +389,8 @@
     // edits and browser preferences must not silently change camera consent.
     agenticSavedBaseUrl = settings.base_url || settings.api_base || "";
     agenticRevision += 1;
-    elements.modelInput.value = settings.model || saved.model || "";
+    savedModelName = settings.model || "";
+    elements.modelInput.value = savedModelName || saved.model || "";
     elements.apiKeyInput.value = "";
     voicePreference = storedPreference(VOICE_KEY) || settings.voice || saved.voice || DEFAULT_VOICE;
     setSpeechLanguage(storedPreference(LANGUAGE_KEY) || settings.language || saved.language, false);
@@ -461,10 +463,23 @@
       settingsConfigured = true;
       elements.agentSetupNotice.hidden = true;
       elements.apiKeyInput.value = "";
-      setSettingsMessage("设置已保存：名字、API 地址、模型和音色下次自动填入；API Key 只保存在本次后端内存中。", "success");
       setAgentState("idle");
-      void loadAgenticStatus();
-      window.setTimeout(() => elements.settingsDialog.close(), 650);
+      if (elements.settingsDialog.hasAttribute?.("data-sim-vision")) {
+        updateSimModelDraft();
+        elements.settingsDialog.dispatchEvent(new Event("so101:sim-model-saved"));
+        setSettingsMessage("模型设置已保存。仿真发图授权请看上方“真实相机”一栏，勾选即生效。", "success");
+        return;
+      }
+      agenticSettingsDirty = false;
+      agenticSettingsMessage = "";
+      agenticState = null;
+      if (elements.agenticVisionEnabled) elements.agenticVisionEnabled.checked = false;
+      renderAgenticStatus();
+      if (agenticReadPending) await agenticReadPending;
+      await loadAgenticStatus({ syncControls: true });
+      setSettingsMessage(agenticState?.vision_enabled
+        ? "设置已保存，画面授权仍开启。可以关闭设置。"
+        : "模型已保存。需要看图时，请勾选画面授权并点击“应用情境决策设置”，无需再次保存。", "success");
     } catch (error) {
       setSettingsMessage(error.message, "error");
     } finally {
@@ -502,6 +517,10 @@
   function openSettings() {
     setSettingsMessage("");
     if (!elements.settingsDialog.open) elements.settingsDialog.showModal();
+    if (elements.settingsDialog.hasAttribute?.("data-sim-vision")) {
+      updateSimModelDraft();
+      return;
+    }
     agenticSettingsMessage = "";
     agenticSettingsDirty = false;
     // Start from disabled consent while fetching current in-memory settings.
@@ -542,13 +561,54 @@
     return `${backend} · ${phase || activity}；${mode}${diagnostic}。`;
   }
 
+  function updateSimModelDraft() {
+    if (!elements.settingsDialog.hasAttribute?.("data-sim-vision")) return;
+    const pending = elements.modelInput.value.trim() !== savedModelName ||
+      elements.baseUrlInput.value.trim().replace(/\/+$/, "") !== agenticSavedBaseUrl.replace(/\/+$/, "") ||
+      Boolean(elements.apiKeyInput.value.trim());
+    elements.settingsDialog.toggleAttribute("data-model-draft", pending);
+    elements.settingsDialog.dispatchEvent(new Event("so101:sim-model-draft"));
+  }
+
+  function modelEditsPending() {
+    if (!agenticState?.model_name) return false;
+    return elements.modelInput.value.trim() !== agenticState.model_name ||
+      elements.baseUrlInput.value.trim().replace(/\/+$/, "") !== agenticSavedBaseUrl.replace(/\/+$/, "") ||
+      Boolean(elements.apiKeyInput.value.trim());
+  }
+
+  function renderSceneInput(state) {
+    const input = byId("companionVisionInput");
+    const travel = byId("companionTravel");
+    if (!input || !travel) return;
+    input.textContent = !state?.enabled ? "情境决策未启用，模型不接收画面。" :
+      !state.camera_ready ? "未取得新鲜腕部画面，请检查视频连接。" :
+      state.vision_enabled ? "腕部画面可用，已授权。每轮是否带图请看聊天标记。" :
+      "腕部相机有画面，仅在本机检测。需要看图时请在 Agent 设置里授权。";
+    const labels = ["底座", "肩部", "肘部", "腕俯仰", "腕旋转", "夹爪"];
+    const lines = Object.values(state?.joint_ranges || {}).sort((a, b) => a.id - b.id).map(row => {
+      const angle = Number.isFinite(row.min_deg) && Number.isFinite(row.max_deg);
+      const unit = angle ? "°" : row.id === 6 ? "%" : "";
+      const fmt = n => Number.isFinite(n) ? n.toFixed(1) + unit : "—";
+      const scale = angle ? (row.max_deg - row.min_deg) / (row.max - row.min) : 1;
+      const bounds = fmt(angle ? row.min_deg : row.min) + " ～ " + fmt(angle ? row.max_deg : row.max);
+      const now = !state.robot_connected ? "未连接" : !row.enabled ? "受限" :
+        !Number.isFinite(row.position) ? "等待反馈" : !row.in_range ? "超出工作范围" :
+        "当前 " + fmt(angle ? row.position_deg : row.position) + "  余量 " +
+        fmt(row.to_min * scale) + " / " + fmt(row.to_max * scale);
+      return "ID" + row.id + " " + labels[row.id - 1] + "  " + bounds + "  ·  " + now;
+    });
+    travel.textContent = lines.join("\n") || "暂无关节状态";
+  }
+
   function renderAgenticStatus() {
     if (!elements.agenticEnabled || !elements.agenticVisionEnabled) return;
     const writable = window.so101FollowerControl?.state?.operator === true;
     const ready = Boolean(agenticState) && !agenticReadError;
     elements.agenticEnabled.disabled = agenticSettingsBusy || !ready || !writable;
     elements.agenticVisionEnabled.disabled = agenticSettingsBusy || !ready || !writable ||
-      !elements.agenticEnabled.checked || !agenticState?.model_configured;
+      !elements.agenticEnabled.checked || !agenticState?.model_configured ||
+      (modelEditsPending() && !agenticState?.vision_enabled);
     if (elements.saveAgenticSettingsButton) {
       elements.saveAgenticSettingsButton.disabled = agenticSettingsBusy || !ready || !writable;
       elements.saveAgenticSettingsButton.textContent = agenticSettingsBusy ? "正在应用…" : "应用情境决策设置";
@@ -562,6 +622,7 @@
       // disables this checkbox. A remembered URL/model does not restore a Key.
       ready && elements.agenticEnabled.checked && !agenticState.model_configured ?
         "云端视觉暂不可选：当前后端未保存 API Key。请在上方填写 API Key，点击弹窗底部“保存设置”，再勾选画面授权。" :
+      modelEditsPending() ? "模型或密钥已修改，请先保存设置。修改连接信息后需重新授权。" :
       agenticSettingsMessage || (agenticSettingsDirty ? "设置尚未应用；画面授权仅在点击应用后生效。" : agenticSummary(agenticState));
     if (elements.agenticSettingsStatus) {
       elements.agenticSettingsStatus.textContent = status;
@@ -578,6 +639,7 @@
       throw new Error("后台返回的情境决策状态不完整");
     }
     agenticState = payload;
+    renderSceneInput(payload);
     const service = typeof payload.model_service === "string" ? payload.model_service : payload.model_service?.base_url;
     if (typeof service === "string") agenticSavedBaseUrl = service;
     agenticReadError = "";
@@ -626,7 +688,7 @@
       enabled: elements.agenticEnabled.checked,
       vision_enabled: elements.agenticEnabled.checked && elements.agenticVisionEnabled.checked,
     };
-    if (payload.vision_enabled && !agenticState.model_configured) {
+    if (payload.vision_enabled && (!agenticState.model_configured || modelEditsPending())) {
       agenticSettingsMessage = "请先保存有效的模型配置，再授权发送相机画面。";
       renderAgenticStatus();
       return;
@@ -732,6 +794,9 @@
     const actions = payload.actions || payload.plan?.actions || [];
     if (!Array.isArray(actions) || !actions.length) return "";
     const labels = {
+      perform_dance: "跳舞",
+      start_human_follow: "启动人体跟随",
+      stop_human_follow: "停止人体跟随",
       enter_pet_pose: "低头停留2秒并回位",
       leave_pet_pose: "小幅抬头",
       return_to_action_start: "回到刚才的位置",
@@ -757,7 +822,10 @@
       wave: "腕部挥动",
       wiggle: "轻轻摆动",
     };
-    return `已安排动作：${actions.map((item) => {
+    const state = String(payload.state || "").toUpperCase();
+    const stage = state === "WAITING_CONFIRMATION" ? "待确认" :
+      state === "READY" ? "等待语音开始" : "已提交";
+    return `${stage} · ${actions.map((item) => {
       const name = item.name || item.action;
       if (name === "perform_greeting") {
         const count = Number(item.arguments?.count ?? 2);
@@ -923,12 +991,12 @@
           method: "POST",
           body: JSON.stringify({ task_id: taskId }),
         });
-        appendMessage("assistant", extractReply(result), {
-          meta: actionMeta(result) || "已确认动作计划，等待执行状态更新",
+        appendMessage("assistant", "已确认，动作已提交。", {
+          meta: actionMeta(result) || "等待执行状态更新",
         });
         await pollAgentStatus();
       } catch (error) {
-        appendMessage("assistant", `确认执行失败：${error.message}`);
+        appendMessage("assistant", `确认执行失败：${friendlyAgentError(error.message)}`);
         setAgentState("error", error.message);
       } finally {
         finish();
@@ -1011,7 +1079,9 @@
         return;
       }
       const reply = extractReply(payload);
-      appendMessage("assistant", reply, { meta: actionMeta(payload) });
+      const evidence = payload.image_attached === true ? "本轮已带相机图" :
+        payload.plan_source === "cloud" ? "本轮未带图" : "本机处理 · 未发图";
+      appendMessage("assistant", reply, { meta: [evidence, actionMeta(payload)].filter(Boolean).join("  |  ") });
       if (payload.requires_confirmation || state === "waiting_confirmation") {
         appendConfirmationControls(payload.task_id);
       }
@@ -1766,6 +1836,10 @@
       elements.toggleApiKeyButton.textContent = visible ? "显示" : "隐藏";
     });
     elements.settingsForm.addEventListener("submit", saveSettings);
+    for (const field of [elements.baseUrlInput, elements.apiKeyInput, elements.modelInput]) {
+      field.addEventListener("input", renderAgenticStatus);
+      field.addEventListener("input", updateSimModelDraft);
+    }
     elements.agenticEnabled?.addEventListener("change", agenticSettingsChanged);
     elements.agenticVisionEnabled?.addEventListener("change", agenticSettingsChanged);
     elements.saveAgenticSettingsButton?.addEventListener("click", () => void saveAgenticSettings());

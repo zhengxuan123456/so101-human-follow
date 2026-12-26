@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, TypedDict
 
 from .agent_client import MAX_SCENE_IMAGE_BYTES, validate_behavior
+from .config import ALL_JOINTS
 from .robot_trace import trace_event
 from .interaction_graph import UnifiedDecisionGraph
 
@@ -24,6 +25,32 @@ MAX_FRAME_AGE_S = 1.0
 MODEL_INTERVAL_S = 12.0
 MODEL_TIMEOUT_S = 8.0
 _IDENTITY_FIELDS = ("epoch", "camera_session", "companion_session", "target_id")
+_JOINT_HOLD_STATES = frozenset({"stalled", "held", "fault", "partial_hold"})
+
+
+def _joint_hold_scope(feedback: dict) -> tuple[str, ...] | None:
+    """Only an explicit, known local joint hold may coexist with planning.
+
+    This grants no motor permission: the engine checks these joints and their
+    dependencies at execution. Unknown scope and a whole-arm hold still yield.
+    """
+    if feedback.get("scope_valid", True) is not True:
+        return None
+    joints = set()
+    for key in ("held_joints", "stalled_joints"):
+        values = feedback.get(key, ())
+        if not isinstance(values, (list, tuple)) or len(values) > 8:
+            return None
+        for value in values:
+            if not isinstance(value, str):
+                return None
+            joint = value if value.endswith(".pos") else value + ".pos"
+            if joint not in ALL_JOINTS:
+                return None
+            joints.add(joint)
+    if not joints or len(joints) == len(ALL_JOINTS):
+        return None
+    return tuple(joint for joint in ALL_JOINTS if joint in joints)
 
 
 def _number(value: Any) -> float | None:
@@ -49,6 +76,28 @@ def safe_scene(raw: Any) -> dict:
         result[key] = _number(raw.get(key))
     for key in ("companion_enabled", "autonomous", "user_pending"):
         result[key] = raw.get(key) is True
+    for key in ("camera_ready", "face_visible", "hand_visible", "robot_connected",
+                "neutral_ready", "human_follow_active"):
+        if key in raw:
+            result[key] = raw[key] is True
+    for key in ("feedback_age_s", "people_count", "hand_open"):
+        if _number(raw.get(key)) is not None:
+            result[key] = _number(raw[key])
+    ranges = raw.get("joint_ranges")
+    if isinstance(ranges, dict):
+        result["joint_ranges"] = {}
+        for index, joint in enumerate(ALL_JOINTS, 1):
+            row = ranges.get(joint)
+            if not isinstance(row, dict):
+                continue
+            clean = {"id": index, "enabled": row.get("enabled") is True}
+            for field in ("min", "max", "position", "to_min", "to_max",
+                          "min_deg", "max_deg", "position_deg"):
+                if _number(row.get(field)) is not None:
+                    clean[field] = _number(row[field])
+            if "in_range" in row:
+                clean["in_range"] = row["in_range"] is True
+            result["joint_ranges"][joint] = clean
     result["hand_active"] = bool(raw.get("hand_active"))
     motion = raw.get("agent_motion")
     result["agent_motion"] = motion.get("active") is True if isinstance(motion, dict) else motion is True
@@ -76,7 +125,13 @@ def safe_scene(raw: Any) -> dict:
         for key in ("held_joints", "stalled_joints"):
             joints = feedback.get(key)
             if isinstance(joints, (list, tuple)):
-                result["body_feedback"][key] = [j for j in joints[:8] if isinstance(j, str) and re.fullmatch(r"[a-z_]{1,32}(\.pos)?", j)]
+                result["body_feedback"][key] = [
+                    j if j.endswith(".pos") else j + ".pos" for j in joints[:8]
+                    if isinstance(j, str) and (j if j.endswith(".pos") else j + ".pos") in ALL_JOINTS]
+        if state in _JOINT_HOLD_STATES:
+            # Keep invalid scope invalid after sanitizing: silently dropping an
+            # unknown name must not turn an ambiguous fault into a local hold.
+            result["body_feedback"]["scope_valid"] = _joint_hold_scope(feedback) is not None
     return result
 
 
@@ -98,7 +153,7 @@ def _ineligible(scene: dict, now: float) -> str | None:
     if scene.get("proximity") not in {"SAFE", "SLOW"}:
         return "unsafe_proximity"
     feedback = scene.get("body_feedback", {})
-    if feedback.get("state") in {"stalled", "held", "fault"}:
+    if feedback.get("state") in _JOINT_HOLD_STATES and _joint_hold_scope(feedback) is None:
         return "body_feedback_hold"
     if any(scene.get(key) is None for key in _IDENTITY_FIELDS[:3]):
         return "missing_session"
@@ -151,6 +206,7 @@ class AgenticRuntime:
         self._model_http_status: int | None = None
         self._local_step = 0
         self._seen_identity: tuple | None = None
+        self._last_greeting: tuple | None = None
         self._job: _ModelJob | None = None
         self._graph_backend = "local_fallback"
         shared_graph = getattr(service, "decision_graph", None)
@@ -198,9 +254,14 @@ class AgenticRuntime:
         # epoch guards writes, while first-seen belongs to a person/camera/session.
         # A dialogue or automatic action changes epoch, but must not greet again.
         social_identity = tuple(scene.get(key) for key in ("camera_session", "companion_session", "target_id"))
+        recent_greeting = bool(self._last_greeting and self._last_greeting[0] == social_identity[:2]
+                               and time.monotonic() - self._last_greeting[1] < 30.0)
+        if recent_greeting and candidate and candidate.get("behavior") == "greet":
+            candidate = {**candidate, "behavior": "attend"}
         state: _GraphState = {"scene": scene, "decision_id": decision_id or uuid.uuid4().hex[:16],
                               "now": time.monotonic(), "candidate": {},
-                              "first_seen": social_identity != self._seen_identity, "local_step": self._local_step}
+                              "first_seen": not recent_greeting and social_identity != self._seen_identity,
+                              "local_step": self._local_step}
         generation = self._generation
         def current():
             with self._lock:
@@ -288,6 +349,7 @@ class AgenticRuntime:
             generation = self._generation
         scene = safe_scene(self._observe(include_image=False))
         with self._lock:
+            scene["vision_authorized"] = self._vision_enabled
             return scene if generation == self._generation and self._enabled and not self._stop.is_set() else {}
 
     def context_for_message(self) -> dict:
@@ -297,6 +359,7 @@ class AgenticRuntime:
             generation, vision = self._generation, self._vision_enabled
         raw = self._observe(include_image=vision)
         scene = safe_scene(raw)
+        scene["vision_authorized"] = vision
         result = {"robot_context": scene}
         observed, age = scene.get("observed_at"), scene.get("frame_age_s")
         frame = raw.get("frame_jpeg") if isinstance(raw, dict) else None
@@ -366,7 +429,8 @@ class AgenticRuntime:
         job.thread = threading.Thread(target=request, name="so101-agentic-model", daemon=True)
         job.thread.start()
         trace_event(LOGGER, "agentic.model_started", decision_id=job.decision_id, epoch=fresh.get("epoch"),
-                    camera_session=fresh.get("camera_session"), target_id=fresh.get("target_id"), timeout_s=MODEL_TIMEOUT_S)
+                    camera_session=fresh.get("camera_session"), target_id=fresh.get("target_id"), timeout_s=MODEL_TIMEOUT_S,
+                    held_joints=_joint_hold_scope(fresh.get("body_feedback", {})) or ())
 
     def _collect_model(self, scene: dict, generation: int, now: float) -> tuple[dict | None, str | None]:
         with self._lock:
@@ -422,10 +486,13 @@ class AgenticRuntime:
                 self._last_decision = dict(decision)
                 self._next_decision_at = time.monotonic() + decision["duration_s"]
                 self._seen_identity = tuple(current.get(key) for key in ("camera_session", "companion_session", "target_id"))
+                if decision["behavior"] == "greet":
+                    self._last_greeting = (self._seen_identity[:2], time.monotonic())
                 self._local_step += 1
         trace_event(LOGGER, "agentic.decision_applied" if applied else "agentic.decision_rejected",
                     decision_id=decision["decision_id"], behavior=decision["behavior"], source=decision["source"],
-                    epoch=decision["epoch"], companion_session=decision.get("companion_session"))
+                    epoch=decision["epoch"], companion_session=decision.get("companion_session"),
+                    held_joints=_joint_hold_scope(current.get("body_feedback", {})) or ())
         return applied
 
     def _tick(self) -> None:

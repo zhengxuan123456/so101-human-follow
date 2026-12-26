@@ -115,8 +115,10 @@ class SocialEngineFlowTests(unittest.TestCase):
         self.assertEqual(self.engine._social_feedback["state"], "stalled")
         self.assertIsNotNone(self.engine._companion_social_fault)
         self.assertEqual(self.engine._agent_motion_state, "CANCELLED")
-        self.assertEqual(self.engine._companion_skill_block_reason_locked(
-            self.b.f.clock, self.b.f.target_id, self.b.f.client_id), "body_feedback_hold")
+        self.assertIsNone(self.engine._companion_skill_block_reason_locked(
+            self.b.f.clock, self.b.f.target_id, self.b.f.client_id),
+            "a scoped feedback latch must leave healthy-axis responses available")
+        self.assertTrue({S, E} <= self.engine._agent_fault_excluded_joints_locked())
         after = len(self.b.f.writes)
         for _ in range(12):
             self.b.tick(distance="SAFE", attention="verified")

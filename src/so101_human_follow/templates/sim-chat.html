@@ -1,0 +1,118 @@
+<dialog id="simChat" class="mode-dialog" aria-labelledby="scTitle">
+  <header class="sc-head">
+    <div class="sc-title">
+      <span class="sc-signal" aria-hidden="true"></span>
+      <div><p class="section-kicker">SO-101 &nbsp; / &nbsp; MUJOCO</p><h2 id="scTitle">仿真对话</h2></div>
+    </div>
+    <div class="sc-row">
+      <button type="button" id="scReset" disabled>复位</button>
+      <button type="button" id="scStop" disabled><span aria-hidden="true">■</span> 停止仿真</button>
+      <button id="scClose" type="button" class="dialog-close" aria-label="关闭仿真对话">×</button>
+    </div>
+  </header>
+  <div class="sc-layout">
+    <section class="sc-view" aria-label="虚拟机械臂">
+      <div class="sc-stage">
+        <img id="scImage" alt="SO-101 六轴机械臂的实时 MuJoCo 仿真画面" hidden>
+        <span id="scFrameHint" role="status">正在加载 SO-101 模型…</span>
+        <div class="sc-overlay">
+          <span>仅仿真 · 不驱动真机</span>
+          <button id="scCamera" type="button" disabled>仿真腕部视角</button>
+        </div>
+        <button type="button" id="scLiveThumb" hidden aria-label="放大或缩小真实相机预览">
+          <img id="scLiveImage" alt="本机真实相机的实时预览">
+          <span id="scLiveBadge">真人预览</span>
+        </button>
+        <div class="sc-progress">
+          <div><strong id="scMotion">等待指令</strong><span id="scTime"></span></div>
+          <progress id="scProgress" value="0" max="1" aria-label="仿真动作进度"></progress>
+        </div>
+      </div>
+      <section class="sc-live-panel" aria-label="真实相机">
+        <div class="sc-live-controls">
+          <label for="scLiveDevices">真实相机</label>
+          <select id="scLiveDevices" aria-label="真实相机设备" disabled><option>正在查找相机…</option></select>
+          <button type="button" id="scLiveRefresh" disabled>刷新设备</button>
+          <button type="button" id="scLiveConnect" class="sc-primary" disabled>连接相机</button>
+        </div>
+        <div class="sc-live-summary">
+          <p id="scLiveState" role="status" class="sc-note">仅在点击连接后打开设备。</p>
+          <label id="scMarksLabel" hidden><input type="checkbox" id="scMarks" checked>显示关键点</label>
+        </div>
+        <div id="scLivePrivacy" hidden>
+          <label title="当前相机的快照可能包含人脸和周围环境。切换相机或关闭仿真时撤销授权。">
+            <input type="checkbox" id="scLiveShare" disabled>
+            <span id="scLiveRecipient">仅本机检测</span>
+          </label>
+          <p id="scLiveError" class="sc-note" role="alert" hidden></p>
+        </div>
+        <section class="sc-buddy" aria-label="虚拟机械臂主动陪伴">
+          <div class="sc-buddy-top">
+            <label class="sc-buddy-switch"><input type="checkbox" id="scBuddy" disabled>主动陪伴</label>
+            <span class="sc-note" id="scBuddyHint" role="status">等待仿真就绪</span>
+            <details id="scRemember"><summary>偏好与记忆</summary></details>
+          </div>
+          <div class="sc-buddy-body" id="scBuddyPanel" hidden>
+            <label>互动频率
+              <select id="scPace">
+                <option value="low">少打扰</option><option value="normal">自然</option>
+                <option value="high">活泼</option><option value="quiet">安静</option>
+              </select>
+            </label>
+            <label><input id="scAutoVision" type="checkbox" disabled>允许主动看图</label>
+            <p class="sc-note" id="scAutoHint"></p>
+            <div class="sc-buddy-memory">
+              <strong>本地记忆</strong>
+              <span id="scMemory"></span>
+              <p class="sc-note">试着说“以后叫我小鱼”“我喜欢你点头”“别打扰我”或“继续陪我”。只在本地 JSON 保存偏好和问候次数。</p>
+              <button type="button" id="scForget">清空记忆</button>
+              <span id="scErase" hidden>
+                <button type="button" id="scEraseYes">确认清空</button>
+                <button type="button" id="scEraseNo">保留</button>
+              </span>
+            </div>
+          </div>
+          <p role="alert" class="sc-note" id="scBuddyError" hidden></p>
+        </section>
+      </section>
+      <div class="sc-camera">
+        <label for="scAzimuth">环绕</label><input id="scAzimuth" type="range" min="-180" max="180" value="140">
+        <label for="scZoom">距离</label><input id="scZoom" type="range" min="0.4" max="1.5" value="0.76" step="0.02">
+      </div>
+      <div id="scJoints" aria-label="六个关节的实时模型角度"></div>
+      <p class="sc-note">角度来自 MuJoCo 模型，进度条表示动作播放进度。仿真不能验证真机零位、负载或避障。</p>
+    </section>
+    <section class="sc-conversation" aria-label="与仿真 Agent 对话">
+      <div class="sc-chat-head">
+        <div><h3 id="scName">小助手</h3><span id="scModel" class="sc-note">准备中</span></div>
+        <button type="button" id="scSettings">Agent 设置</button>
+      </div>
+      <div id="scLog" role="log" aria-live="polite" aria-label="仿真对话记录"></div>
+      <div class="sc-inputs">
+        <div id="scConfirmRow" hidden>
+          <button type="button" id="scConfirm" class="sc-primary">确认在仿真中执行</button>
+          <button type="button" id="scCancel">取消</button>
+        </div>
+        <div id="scQuick" aria-label="常用仿真指令">
+          {% for text in ["开启人体跟随", "开启手部跟随", "停止跟随", "点头", "挥手", "夹爪张合一次", "撒娇", "跳舞", "当前角度"] %}
+          <button type="button" data-command="{{ text }}" disabled>{{ text }}</button>
+          {% endfor %}
+        </div>
+        <div class="sc-row sc-voice">
+          <button type="button" id="scMic" aria-pressed="false" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/>
+            </svg>
+            <span id="scMicLabel">开始语音</span>
+          </button>
+          <label><input type="checkbox" id="scSpeak" checked> 朗读回复</label>
+        </div>
+        <p id="scNotice" role="status" class="sc-note"></p>
+        <form id="scForm">
+          <input id="scInput" type="text" maxlength="500" autocomplete="off" aria-label="仿真对话内容" placeholder="试试“点头两次，然后挥手”" required disabled>
+          <button id="scSend" type="submit" class="sc-primary" disabled>发送</button>
+        </form>
+      </div>
+    </section>
+  </div>
+</dialog>
